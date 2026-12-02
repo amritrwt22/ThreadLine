@@ -1,0 +1,21 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: threadline-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: threadline
+      POSTGRES_USER: threadline_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "5434:5432"
+    volumes:
+      - threadline_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U threadline_user -d threadline"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  threadline_pgdata:
