@@ -64,19 +64,19 @@ FUNCTIONS
         Insert a new conversation and return its generated details.
 
     get_conversation
-        Fetch one conversation using its integer ID.
+        Fetch one active conversation using its integer ID.
 
     list_conversations
-        Retrieve conversations ordered by their most recent activity.
+        Retrieve active conversations ordered by their most recent activity.
 
     update_conversation_title
-        Change a conversation's title and refresh its activity timestamp.
+        Change an active conversation's title and refresh its activity timestamp.
 
     update_conversation_activity
         Refresh updated_at when a message or summary changes.
 
     delete_conversation
-        Delete a conversation and its dependent records.
+        Soft-delete a conversation while preserving its dependent records.
 
 TRANSACTION GROUPING
 
@@ -93,8 +93,8 @@ TRANSACTION GROUPING
         update_conversation_title       update title and activity timestamp
 
     T4  delete a conversation
-        delete_conversation             delete the conversation and its
-                                        dependent records through CASCADE
+        delete_conversation             set deleted_at and updated_at
+                                        without physically deleting the row
 
     The service layer decides when these transactions begin and commit.
     Read operations do not require multiple repository operations.
@@ -107,7 +107,10 @@ DATABASE DESIGN
     - updated_at is explicitly refreshed when conversation activity changes.
     - Messages are stored separately in the messages table.
     - Conversation summaries are stored separately in conversation_summaries.
-    - Deleting a conversation cascades to its messages, summary and LLM calls.
+    - Deleting a conversation sets deleted_at instead of physically deleting it.
+    - Messages, summaries and LLM call history remain stored after deletion.
+    - Normal repository retrieval excludes soft-deleted conversations.
+    - ON DELETE CASCADE remains a database-level safeguard for physical deletion.
     - prompt_versions is independent of conversations and is not deleted.
 
 RETURN FORMAT
@@ -130,10 +133,7 @@ from psycopg.rows import dict_row
 # CREATE CONVERSATION
 # ---------------------------------------------------------------------------
 
-def create_conversation(
-    conn: Connection,
-    title: str = "New Conversation",
-) -> dict[str, Any]:
+def create_conversation(conn: Connection, title: str = "New Conversation",) -> dict[str, Any]:
     """Create a new conversation and return its generated details.
 
     IN
@@ -191,11 +191,8 @@ def create_conversation(
 # GET CONVERSATION
 # ---------------------------------------------------------------------------
 
-def get_conversation(
-    conn: Connection,
-    conversation_id: int,
-) -> dict[str, Any] | None:
-    """Fetch one conversation using its unique identifier.
+def get_conversation(conn: Connection, conversation_id: int,) -> dict[str, Any] | None:
+    """Fetch one active conversation using its unique identifier.
 
     IN
         conn
@@ -211,11 +208,14 @@ def get_conversation(
             created_at  datetime
             updated_at  datetime
 
-        None if no conversation exists with the supplied ID.
+        None if no active conversation exists with the supplied ID.
 
     STEPS
-      1. SELECT the conversation matching the supplied ID.
+      1. SELECT the active conversation matching the supplied ID.
       2. Return the row as a dictionary, or None if no row matched.
+
+    Soft-deleted conversations are treated as unavailable during normal
+    retrieval, even though their rows remain in the database.
 
     Only conversation metadata is retrieved here.
 
@@ -230,11 +230,14 @@ def get_conversation(
     with conn.cursor(row_factory=dict_row) as cur:
 
         # The primary key guarantees that at most one row can match.
+        # The deleted_at condition hides soft-deleted conversations from
+        # normal application retrieval.
         cur.execute(
             """
             SELECT id, title, created_at, updated_at
             FROM conversations
             WHERE id = %s
+              AND deleted_at IS NULL
             """,
             (conversation_id,),
         )
@@ -247,12 +250,8 @@ def get_conversation(
 # LIST CONVERSATIONS
 # ---------------------------------------------------------------------------
 
-def list_conversations(
-    conn: Connection,
-    limit: int = 50,
-    offset: int = 0,
-) -> list[dict[str, Any]]:
-    """Retrieve conversations ordered by their most recent activity.
+def list_conversations(conn: Connection, limit: int = 50, offset: int = 0,) -> list[dict[str, Any]]:
+    """Retrieve active conversations ordered by their most recent activity.
 
     IN
         conn
@@ -280,10 +279,12 @@ def list_conversations(
         An empty list if no conversations match the query.
 
     STEPS
-      1. SELECT conversation metadata.
+      1. SELECT active conversation metadata.
       2. Sort by updated_at DESC so recently active conversations appear first.
       3. Apply LIMIT and OFFSET for pagination.
       4. Return all matching rows as a list of dictionaries.
+
+    Soft-deleted conversations are excluded from the listing.
 
     created_at DESC is used as a secondary ordering condition when multiple
     conversations have the same updated_at timestamp.
@@ -304,6 +305,9 @@ def list_conversations(
 
         # Order by recent activity first for the conversation sidebar.
         #
+        # The deleted_at condition excludes soft-deleted conversations and
+        # allows PostgreSQL to consider the partial sidebar index.
+        #
         # created_at and id provide stable secondary ordering when timestamps
         # are equal, so pagination does not have an ambiguous row order.
         #
@@ -313,6 +317,7 @@ def list_conversations(
             """
             SELECT id, title, created_at, updated_at
             FROM conversations
+            WHERE deleted_at IS NULL
             ORDER BY updated_at DESC, created_at DESC, id DESC
             LIMIT %s OFFSET %s
             """,
@@ -326,12 +331,8 @@ def list_conversations(
 # UPDATE CONVERSATION TITLE
 # ---------------------------------------------------------------------------
 
-def update_conversation_title(
-    conn: Connection,
-    conversation_id: int,
-    title: str,
-) -> dict[str, Any] | None:
-    """Update the title of an existing conversation.
+def update_conversation_title(conn: Connection, conversation_id: int, title: str,) -> dict[str, Any] | None:
+    """Update the title of an existing active conversation.
 
     IN
         conn
@@ -350,12 +351,15 @@ def update_conversation_title(
             created_at  datetime
             updated_at  datetime
 
-        None if no conversation exists with the supplied ID.
+        None if no active conversation exists with the supplied ID.
 
     STEPS
-      1. UPDATE the title of the matching conversation.
+      1. UPDATE the title of the matching active conversation.
       2. Refresh updated_at to the time the UPDATE statement executes.
       3. RETURNING retrieves the updated conversation.
+
+    Soft-deleted conversations cannot be renamed through normal application
+    operations.
 
     clock_timestamp() is used instead of now().
 
@@ -384,13 +388,14 @@ def update_conversation_title(
             SET title = %s,
                 updated_at = clock_timestamp()
             WHERE id = %s
+              AND deleted_at IS NULL
             RETURNING id, title, created_at, updated_at
             """,
             (title, conversation_id),
         )
 
         # UPDATE ... RETURNING gives the updated row.
-        # If no conversation matched, fetchone() returns None.
+        # If no active conversation matched, fetchone() returns None.
         return cur.fetchone()
 
 
@@ -398,11 +403,8 @@ def update_conversation_title(
 # UPDATE CONVERSATION ACTIVITY
 # ---------------------------------------------------------------------------
 
-def update_conversation_activity(
-    conn: Connection,
-    conversation_id: int,
-) -> bool:
-    """Refresh the activity timestamp of an existing conversation.
+def update_conversation_activity(conn: Connection, conversation_id: int,) -> bool:
+    """Refresh the activity timestamp of an existing active conversation.
 
     IN
         conn
@@ -414,11 +416,11 @@ def update_conversation_activity(
     OUT
         bool
 
-        True  - The conversation existed and updated_at was refreshed.
-        False - No conversation with the supplied ID existed.
+        True  - The active conversation existed and updated_at was refreshed.
+        False - No active conversation with the supplied ID existed.
 
     STEPS
-      1. UPDATE updated_at for the matching conversation.
+      1. UPDATE updated_at for the matching active conversation.
       2. Use rowcount to determine whether a conversation was found.
 
     The conversations table stores updated_at so the application can list
@@ -427,8 +429,11 @@ def update_conversation_activity(
     A new message or an updated conversation summary counts as activity.
     However, those records are stored in different tables.
 
-    This function allows the service to refresh the parent conversation's
-    timestamp without writing SQL against the conversations table itself.
+        This function centralizes updates to conversations.updated_at.
+
+    Other repositories must not directly update this column. They call
+    this function through the service layer whenever a message or summary
+    changes.
 
     Example:
 
@@ -444,6 +449,9 @@ def update_conversation_activity(
 
     The message and summary repositories must not update conversations
     directly. Conversation metadata is owned by this repository.
+
+    Soft-deleted conversations are not considered active and cannot have
+    their activity timestamp refreshed through this function.
     """
 
     with conn.cursor() as cur:
@@ -453,12 +461,13 @@ def update_conversation_activity(
             UPDATE conversations
             SET updated_at = clock_timestamp()
             WHERE id = %s
+              AND deleted_at IS NULL
             """,
             (conversation_id,),
         )
 
-        # rowcount is 1 when a conversation was updated,
-        # and 0 when no conversation matched the ID.
+        # rowcount is 1 when an active conversation was updated,
+        # and 0 when no active conversation matched the ID.
         return cur.rowcount > 0
 
 
@@ -466,15 +475,12 @@ def update_conversation_activity(
 # DELETE CONVERSATION
 # ---------------------------------------------------------------------------
 
-def delete_conversation(
-    conn: Connection,
-    conversation_id: int,
-) -> bool:
-    """Delete a conversation using its unique identifier.
+def delete_conversation(conn: Connection, conversation_id: int,) -> bool:
+    """Soft-delete a conversation using its unique identifier.
 
     IN
         conn
-            An open Psycopg connection.
+            An open Psycopg connection. The caller owns the transaction.
 
         conversation_id
             int, identifier of the conversation to delete.
@@ -482,32 +488,26 @@ def delete_conversation(
     OUT
         bool
 
-        True  - Conversation was successfully deleted.
-        False - No conversation with the supplied ID existed.
+        True  - Conversation was successfully soft-deleted.
+        False - No active conversation existed with the supplied ID.
 
     STEPS
-      1. DELETE the matching conversation.
-      2. PostgreSQL applies ON DELETE CASCADE to its dependent records.
-      3. Use rowcount to report whether the conversation existed.
+      1. UPDATE deleted_at with the current timestamp.
+      2. Refresh updated_at to record when the deletion occurred.
+      3. Use rowcount to determine whether an active conversation was found.
 
-    The conversations table is the parent for several dependent tables.
+    Soft deletion preserves the conversation row and all its dependent
+    records, including messages, conversation summary and LLM call history.
 
-    ON DELETE CASCADE handles their deletion automatically:
+    The UPDATE only affects active conversations:
 
-        conversations
-            |
-            |-- messages
-            |
-            |-- conversation_summaries
-            |
-            |-- llm_calls
+        deleted_at IS NULL
 
-    Therefore, this function only needs one DELETE statement.
+    This also makes repeated deletion safe. Once deleted_at is populated,
+    subsequent calls will match no row and return False.
 
-    No separate DELETE queries are required for dependent records.
-
-    prompt_versions is independent of conversations, so deleting a
-    conversation does not delete system prompt versions.
+    ON DELETE CASCADE does not execute because this operation uses UPDATE,
+    not DELETE.
 
     The caller owns the transaction. If deletion is part of a larger
     workflow, it can be wrapped with other database operations in
@@ -518,12 +518,15 @@ def delete_conversation(
 
         cur.execute(
             """
-            DELETE FROM conversations
+            UPDATE conversations
+            SET deleted_at = clock_timestamp(),
+                updated_at = clock_timestamp()
             WHERE id = %s
+              AND deleted_at IS NULL
             """,
             (conversation_id,),
         )
 
-        # rowcount is 1 when a conversation was deleted,
-        # and 0 when no conversation existed with the supplied ID.
+        # rowcount is 1 when an active conversation was soft-deleted,
+        # and 0 when it did not exist or was already deleted.
         return cur.rowcount > 0
