@@ -44,6 +44,14 @@ DROP TABLE IF EXISTS llm_calls, conversation_summaries, messages,
 -- on UPDATE, the service layer sets updated_at explicitly when a message is
 -- added or a summary changes.
 --
+-- deleted_at implements soft deletion. When a conversation is deleted from
+-- the frontend, the service layer sets deleted_at instead of physically
+-- deleting the row. This keeps the conversation and its associated messages,
+-- summary, and LLM call history in the database.
+--
+-- Normal conversation listing and retrieval must exclude rows where
+-- deleted_at IS NOT NULL. A NULL value means the conversation is active.
+--
 -- Authentication and user ownership are deferred to post-MVP, so there is no
 -- user_id column yet.
 
@@ -53,10 +61,20 @@ CREATE TABLE conversations (
                                         -- starts generic until a title is
                                         -- generated from the first user prompt
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                                         -- bump on new messages or summary updates
                                         -- so recently active threads sort first
+    deleted_at  TIMESTAMPTZ DEFAULT NULL
+                                        -- NULL means active; non-NULL means
+                                        -- soft-deleted and hidden from normal
+                                        -- conversation listing and retrieval
 );
+
+-- Supports sidebar listing of active conversations in most-recently-active
+-- order. This is a partial index, so soft-deleted conversations are excluded.
+CREATE INDEX idx_conversations_active_updated
+ON conversations (updated_at DESC, created_at DESC, id DESC)
+WHERE deleted_at IS NULL;
 
 
 -- One row per turn in a conversation.
@@ -189,7 +207,7 @@ ON llm_calls (conversation_id, created_at);
 -- ---------------------------------------------------------------------------
 -- INDEXES
 -- ---------------------------------------------------------------------------
--- Postgres creates an index automatically for every PRIMARY KEY and UNIQUE
+-- Postgres automatically creates an index for every PRIMARY KEY and UNIQUE
 -- constraint. Those already cover:
 --
 --   conversations (id)                     prompt_versions (id)
@@ -200,22 +218,29 @@ ON llm_calls (conversation_id, created_at);
 -- The partial unique index on prompt_versions(is_active) is explicitly
 -- created above. It enforces at most one active prompt version.
 --
--- Explicit indexes added now for queries that filter by parent and order/scan:
+-- Explicit indexes created above for application queries:
 --
---   messages (conversation_id, id)         loads a thread's messages in exact
---                                          ID order and supports
---                                          id > through_message_id slices
+--   conversations (updated_at, created_at, id)
+--       WHERE deleted_at IS NULL             supports active conversation
+--                                            listing ordered by most recent
+--                                            activity. Its leftmost-prefix
+--                                            structure also supports ordering
+--                                            by updated_at alone or by
+--                                            updated_at and created_at.
+--                                            Soft-deleted conversations are
+--                                            excluded from this partial index.
 --
---   llm_calls (conversation_id,            fetches per-conversation usage and call
---              created_at)                 history in chronological order
+--   messages (conversation_id, id)           loads a thread's messages in ID
+--                                            order and supports cutoff queries
+--                                            such as id > through_message_id.
+--
+--   llm_calls (conversation_id, created_at)  fetches per-conversation usage
+--                                            and call history chronologically.
 --
 -- Not added yet — wait until the query exists and check with EXPLAIN ANALYZE:
 --
---   conversations (updated_at)             DEFERRED: sidebar ordering by recency.
---                                          Small tables scan fast; add if thread
---                                          counts grow large and sorting shows up
---
---   llm_calls (message_id)                 DEFERRED: reverse lookup from a message
---                                          to its LLM call. Not needed until a UI
---                                          or debug endpoint inspects per-message calls
+--   llm_calls (message_id)                   DEFERRED: reverse lookup from a
+--                                            message to its LLM call. Not needed
+--                                            until a UI or debug endpoint inspects
+--                                            per-message calls.
 -- ---------------------------------------------------------------------------
