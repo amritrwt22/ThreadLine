@@ -1,8 +1,23 @@
+# Environment variables
 .env
-.venv/
+.env.*
+
+!.env.example
+
+# Python
 __pycache__/
 *.py[cod]
-.pytest_cache/
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
 .DS_Store
-*.log
-.streamlit/secrets.toml
+
+# Test and coverage
+.pytest_cache/
+.coverage
+htmlcov/
