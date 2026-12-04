@@ -7,8 +7,8 @@ parts of the backend.
 
 RESPONSIBILITIES
 
-    1. Create the FastAPI application instance.
-    2. Manage the PostgreSQL connection pool lifecycle.
+    1. Create the application's PostgreSQL connection pool.
+    2. Manage the connection pool lifecycle.
     3. Register API routers.
     4. Expose basic application-level endpoints.
 
@@ -19,7 +19,7 @@ APPLICATION LIFECYCLE
         - The PostgreSQL connection pool is opened.
 
     While the application is running:
-        - API requests use database connections from the pool.
+        - API requests use database connections from the application pool.
         - Connections are returned to the pool after each request.
 
     When Uvicorn shuts down:
@@ -40,9 +40,10 @@ ROUTE REGISTRATION
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
-from backend.db.database import open_pool, close_pool, get_connection
+from backend.core.config import settings
+from backend.db.database import create_pool, open_pool, close_pool, get_connection
 
 
 # ---------------------------------------------------------------------------
@@ -59,21 +60,25 @@ async def lifespan(app: FastAPI):
     Everything before yield runs during startup.
     Everything after yield runs during shutdown.
 
-    We use it to open and close the PostgreSQL connection pool.
-
-    The pool is created with open=False in database.py, so importing
-    that module does not immediately establish database connections.
+    The connection pool is created for this application instance,
+    stored in app.state, and opened during application startup.
     """
 
     # STARTUP
-    # Open the PostgreSQL connection pool before accepting requests.
-    open_pool()
+    # Create an application-specific connection pool.
+    # Store the pool in app.state so all routers can access the same pool through request.app.state.pool without importing it from main.py,
+    # avoiding circular imports between main.py and router modules.
+    app.state.pool = create_pool(settings)
 
-    yield
+    # Open the pool before accepting requests.
+    open_pool(app.state.pool)
 
-    # SHUTDOWN
-    # Release the pool's connections when the application stops.
-    close_pool()
+    try:
+        yield
+    finally:
+        # SHUTDOWN
+        # Close the application's connection pool.
+        close_pool(app.state.pool)
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +89,7 @@ async def lifespan(app: FastAPI):
 #
 # lifespan=lifespan tells FastAPI to execute our lifecycle function
 # during application startup and shutdown.
+
 app = FastAPI(
     title="Threadline API",
     description="Backend API for the Threadline conversational AI application.",
@@ -117,29 +123,28 @@ async def health():
 
 # API routers will be imported and registered here as we implement them.
 #
-# Example (to be added later):
+# Routers can access the application's connection pool through
+# request.app.state.pool.
 #
-# from backend.api.routers import conversations
-# app.include_router(conversations.router, prefix="/api/conversations")
+# We avoid importing the pool from main.py inside routers because that
+# would create unnecessary coupling and could cause circular imports.
+
+
+# ---------------------------------------------------------------------------
+# DATABASE HEALTH CHECK
+# ---------------------------------------------------------------------------
 
 @app.get("/health/db")
-def database_health():
+def database_health(request: Request):
     """
     Check whether PostgreSQL is reachable through the connection pool.
     """
 
-    for conn in get_connection():
+    pool = request.app.state.pool
+
+    for conn in get_connection(pool):
         with conn.cursor() as cur:
             cur.execute("SELECT 1;")
             result = cur.fetchone()
 
         return {"database": "connected", "result": result[0]}
-    
-    
-    
-    
-    
-    
-    
-    
-    
