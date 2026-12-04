@@ -1,20 +1,18 @@
-
--- Threadline schema — five tables: conversations, messages,
--- conversation_summaries, prompt_versions, llm_calls.
+-- Threadline schema — four tables: conversations, messages,
+-- conversation_summaries, llm_calls.
 --
 -- What it holds: persistent chat history for a context-aware assistant. Each
 -- conversation has ordered messages, an optional rolling summary of older
--- turns, versioned system prompts, and a log of every LLM call (with token
+-- turns, Git-tracked system prompts, and a log of every LLM call (with token
 -- counts and failure reasons).
 --
 -- Shape: `conversations` is the root. Messages, summaries, and LLM calls
--- point back to it. `prompt_versions` is standalone, and `llm_calls` links
--- optionally to a message and prompt version.
+-- point back to it. LLM calls optionally link to a message. System prompts
+-- are maintained as files in the Git repository, outside PostgreSQL.
 --
 --   conversations 1 ──< messages
 --                 1 ── 1 conversation_summaries (optional)
---                 1 ──< llm_calls >── prompt_versions (optional)
---                                 >── messages (optional)
+--                 1 ──< llm_calls >── messages (optional)
 --
 -- Generated IDs use SERIAL, which creates an INTEGER column backed by a
 -- PostgreSQL sequence. PostgreSQL automatically generates the next ID.
@@ -33,16 +31,15 @@
 -- to numbered migrations.
 
 
-DROP TABLE IF EXISTS llm_calls, conversation_summaries, messages,
-                     prompt_versions, conversations CASCADE;
+DROP TABLE IF EXISTS llm_calls, conversation_summaries, messages, conversations CASCADE;
 
 
 -- One row per chat thread. The root for messages, summaries, and LLM calls.
 --
--- updated_at tracks the last activity in the thread so the sidebar can list
--- recent conversations first. Because Postgres does not auto-update timestamps
--- on UPDATE, the service layer sets updated_at explicitly when a message is
--- added or a summary changes.
+-- updated_at tracks the last user-visible activity in the thread so the
+-- sidebar can list recent conversations first. The service layer sets it
+-- explicitly when a user message is added or the conversation title changes.
+-- Assistant response completion and summary updates do not change it.
 --
 -- deleted_at implements soft deletion. When a conversation is deleted from
 -- the frontend, the service layer sets deleted_at instead of physically
@@ -62,8 +59,8 @@ CREATE TABLE conversations (
                                         -- generated from the first user prompt
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                                        -- bump on new messages or summary updates
-                                        -- so recently active threads sort first
+                                        -- bump on a new user message or title
+                                        -- change so recently active threads sort first
     deleted_at  TIMESTAMPTZ DEFAULT NULL
                                         -- NULL means active; non-NULL means
                                         -- soft-deleted and hidden from normal
@@ -138,57 +135,35 @@ CREATE TABLE conversation_summaries (
 );
 
 
--- Versioned system prompts so prompt edits don't overwrite past behavior.
---
--- Only one row may have is_active = true at a time. The partial unique index
--- below enforces that at the database layer, while the service layer flips
--- the active version inside a single transaction.
-
-CREATE TABLE prompt_versions (
-    id          SERIAL PRIMARY KEY,
-    version     INTEGER NOT NULL UNIQUE
-                CHECK (version > 0),    -- sequential version number (1, 2, 3...)
-    content     TEXT NOT NULL,
-    is_active   BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- At most one active system prompt at any moment.
-CREATE UNIQUE INDEX idx_prompt_versions_one_active
-ON prompt_versions (is_active)
-WHERE is_active = TRUE;
-
-
 -- One row per external LLM invocation (chat replies or summarization).
 --
 -- Kept separate from `messages` because summarization calls don't produce chat
 -- messages, and failed calls can happen before or without a saved message.
 --
--- message_id and prompt_version_id use ON DELETE SET NULL so usage history
--- survives even if a message or prompt version is later deleted.
+-- message_id uses ON DELETE SET NULL so usage history survives even if the
+-- associated message is later deleted.
 --
 -- error_message holds failure details when status = 'failed' and stays NULL on
 -- success. Truncate/sanitize exception text in Python before storing.
 
 CREATE TABLE llm_calls (
-    id                 SERIAL PRIMARY KEY,
-    conversation_id    INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    message_id         INTEGER REFERENCES messages(id) ON DELETE SET NULL,
-    prompt_version_id  INTEGER REFERENCES prompt_versions(id) ON DELETE SET NULL,
+    id               SERIAL PRIMARY KEY,
+    conversation_id  INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    message_id       INTEGER REFERENCES messages(id) ON DELETE SET NULL,
 
-    call_type          TEXT NOT NULL
-                       CHECK (call_type IN ('chat', 'summarization')),
-    model              TEXT NOT NULL,     -- e.g. gemini-3.1-flash-lite
-    input_tokens       INTEGER
-                       CHECK (input_tokens IS NULL OR input_tokens >= 0),
-    output_tokens      INTEGER
-                       CHECK (output_tokens IS NULL OR output_tokens >= 0),
-    total_tokens       INTEGER
-                       CHECK (total_tokens IS NULL OR total_tokens >= 0),
-    status             TEXT NOT NULL
-                       CHECK (status IN ('success', 'failed')),
-    error_message      TEXT,              -- populated on 'failed', NULL on 'success'
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    call_type        TEXT NOT NULL
+                     CHECK (call_type IN ('chat', 'summarization')),
+    model            TEXT NOT NULL,     -- e.g. gemini-3.1-flash-lite
+    input_tokens     INTEGER
+                     CHECK (input_tokens IS NULL OR input_tokens >= 0),
+    output_tokens    INTEGER
+                     CHECK (output_tokens IS NULL OR output_tokens >= 0),
+    total_tokens     INTEGER
+                     CHECK (total_tokens IS NULL OR total_tokens >= 0),
+    status           TEXT NOT NULL
+                     CHECK (status IN ('success', 'failed')),
+    error_message    TEXT,              -- populated on 'failed', NULL on 'success'
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX idx_llm_calls_conversation_created
@@ -201,7 +176,8 @@ ON llm_calls (conversation_id, created_at);
 --   users / auth tables      authentication and multi-user isolation are deferred
 --   embeddings / vectors     pgvector stays in the image for later; RAG is out of MVP
 --   raw SSE chunk stream     only the final message content and status are persisted
---   system role in messages  active system prompt lives in `prompt_versions`
+--   system prompts            maintained as Git-tracked files under
+--                             backend/prompts/
 
 
 -- ---------------------------------------------------------------------------
@@ -210,13 +186,10 @@ ON llm_calls (conversation_id, created_at);
 -- Postgres automatically creates an index for every PRIMARY KEY and UNIQUE
 -- constraint. Those already cover:
 --
---   conversations (id)                     prompt_versions (id)
---   messages (id)                          prompt_versions (version)
+--   conversations (id)
+--   messages (id)
 --   conversation_summaries (conversation_id)
 --   llm_calls (id)
---
--- The partial unique index on prompt_versions(is_active) is explicitly
--- created above. It enforces at most one active prompt version.
 --
 -- Explicit indexes created above for application queries:
 --
