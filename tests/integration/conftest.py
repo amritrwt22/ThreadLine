@@ -4,20 +4,25 @@ tests/integration/conftest.py
 Shared configuration and fixtures for Threadline's integration tests.
 
 Responsibilities:
-1. Load environment variables from .env.test.
+1. Read test-specific configuration from .env.test.
 2. Ensure integration tests use the separate threadline_test database.
 3. Create a dedicated database connection pool for integration tests.
 4. Open the pool before tests and close it afterwards.
 
 Pytest automatically discovers this file. Fixtures defined here are
 available to all integration tests in this directory and its subdirectories.
+
+Test configuration is read directly into a dictionary rather than loaded
+into the process-wide environment. This prevents integration test
+configuration from unintentionally affecting unit tests or other modules.
 """
 
-import os
 from pathlib import Path
 
 import pytest
-from dotenv import load_dotenv
+from dotenv import dotenv_values
+
+from backend.core.config import Settings
 
 
 # ----------------------------------------------------------
@@ -27,18 +32,30 @@ from dotenv import load_dotenv
 # Locate .env.test in the project root directory.
 TEST_ENV_FILE = Path(__file__).resolve().parents[2] / ".env.test"
 
-# Load test-specific environment variables.
-# override=True ensures .env.test values take priority over existing
-# environment variables.
-load_dotenv(TEST_ENV_FILE, override=True)
+# Read test-specific environment variables into a dictionary.
+#
+# We use dotenv_values() instead of load_dotenv().
+#
+# load_dotenv() would add these variables to os.environ, which is
+# shared across the entire Python process. Since pytest runs unit
+# and integration tests in the same process, this could cause
+# integration test configuration to unintentionally affect unit tests.
+#
+# dotenv_values() only reads the file and returns its values as a
+# dictionary. It does not modify the process-wide environment.
+test_env = {
+    key: value
+    for key, value in dotenv_values(TEST_ENV_FILE).items()
+    if value is not None
+}
 
 
 # ----------------------------------------------------------
 # Test Database Safety Check
 # ----------------------------------------------------------
 
-# Read the database URL loaded from .env.test.
-database_url = os.getenv("DATABASE_URL", "")
+# Get the database URL directly from the dictionary.
+database_url = test_env.get("DATABASE_URL", "")
 
 # Prevent integration tests from accidentally using the development database.
 if not database_url.endswith("/threadline_test"):
@@ -52,11 +69,14 @@ if not database_url.endswith("/threadline_test"):
 # Test Settings
 # ----------------------------------------------------------
 
-# Create a separate Settings object using the test database configuration.
-# _env_file=None prevents Pydantic from loading the regular .env file again.
-from backend.core.config import Settings
-
-test_settings = Settings(_env_file=None)
+# Create a separate Settings object using values read from .env.test.
+#
+# _env_file=None prevents Pydantic from loading the regular .env file.
+# The test configuration is passed explicitly through test_env instead.
+test_settings = Settings(
+    _env_file=None,
+    **test_env,
+)
 
 
 # ----------------------------------------------------------
