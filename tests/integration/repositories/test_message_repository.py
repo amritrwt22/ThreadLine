@@ -49,6 +49,10 @@ TEST COVERAGE
    Verify streaming-to-completed and streaming-to-failed transitions,
    including rejection of invalid or repeated transitions.
 
+8. Message Token Counts
+   Verify that token counts are correctly returned for messages,
+   including messages whose token count is NULL.
+
 SCOPE
 
 These tests focus on message persistence and retrieval at the
@@ -836,4 +840,64 @@ def test_update_message_status(database_pool):
                 other_conversation_id,
                 deleted_conversation_id,
             ),
+        )
+        
+# Test 8: Verify that messages retrieved after a summary checkpoint
+# include their persisted token counts, including NULL values.
+def test_get_messages_after_id_includes_token_count(database_pool):
+    with database_pool.connection() as conn:
+
+        # Create a conversation for testing message token counts.
+        conversation = create_conversation(conn)
+        conversation_id = conversation["id"]
+
+        # Create a message that acts as the summary checkpoint.
+        cutoff_message_id = create_message(
+            conn,
+            conversation_id,
+            "assistant",
+            "Included in existing summary",
+        )
+
+        # Create a completed user message with a known token count.
+        message_with_count_id = create_message(
+            conn,
+            conversation_id,
+            "user",
+            "Message with token count",
+            token_count=6,
+        )
+
+        # Create a completed assistant message without a token count.
+        message_without_count_id = create_message(
+            conn,
+            conversation_id,
+            "assistant",
+            "Message without token count",
+            token_count=None,
+        )
+
+        # Retrieve completed messages after the summary checkpoint.
+        messages = get_messages_after_id(
+            conn,
+            conversation_id,
+            cutoff_message_id,
+        )
+
+        # Verify that both messages are returned in chronological order.
+        assert [message["id"] for message in messages] == [
+            message_with_count_id,
+            message_without_count_id,
+        ]
+
+        # Verify that persisted token counts are returned correctly.
+        assert [message["token_count"] for message in messages] == [
+            6,
+            None,
+        ]
+
+        # Remove the test conversation and its dependent messages.
+        conn.execute(
+            "DELETE FROM conversations WHERE id = %s;",
+            (conversation_id,),
         )
