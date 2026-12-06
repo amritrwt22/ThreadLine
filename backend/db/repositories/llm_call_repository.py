@@ -339,14 +339,9 @@ def get_conversation_token_usage(
 
     STEPS:
         1. Identify the specified active conversation.
-
         2. Retrieve its associated LLM call records.
-
-        3. Calculate total, successful, failed, chat, and
-           summarization call counts.
-
+        3. Calculate call counts and token usage.
         4. Calculate token totals using successful calls only.
-
         5. Return NULL for a token total if any successful call
            is missing that particular usage value.
     """
@@ -419,6 +414,7 @@ def get_conversation_token_usage(
             FROM active_conversation AS ac
             LEFT JOIN llm_calls AS lc
                 ON lc.conversation_id = ac.id
+            GROUP BY ac.id
             """,
             (conversation_id,),
         )
