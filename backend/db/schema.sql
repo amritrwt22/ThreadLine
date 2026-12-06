@@ -87,6 +87,11 @@ WHERE deleted_at IS NULL;
 --
 -- status tracks whether an assistant message finished cleanly, stayed stuck
 -- mid-stream, or failed during generation.
+--
+-- token_count stores the token count for this individual message's content.
+-- User-message counts are obtained through Gemini's token-counting capability;
+-- assistant-message counts come from the generation response's usage metadata.
+-- NULL means the count is unavailable, not zero.
 
 CREATE TABLE messages (
     id               SERIAL PRIMARY KEY,
@@ -95,6 +100,8 @@ CREATE TABLE messages (
     role             TEXT NOT NULL
                      CHECK (role IN ('user', 'assistant')),
     content          TEXT NOT NULL,
+    token_count      INTEGER
+                     CHECK (token_count IS NULL OR token_count >= 0),
     status           TEXT NOT NULL DEFAULT 'completed'
                      CHECK (status IN ('streaming', 'completed', 'failed')),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
