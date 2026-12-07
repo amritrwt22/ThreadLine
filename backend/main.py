@@ -9,21 +9,25 @@ RESPONSIBILITIES
 
     1. Create the application's PostgreSQL connection pool.
     2. Manage the connection pool lifecycle.
-    3. Register API routers.
-    4. Expose basic application-level endpoints.
+    3. Initialize and manage the Gemini LLM client.
+    4. Register API routers.
+    5. Expose basic application-level endpoints.
 
 APPLICATION LIFECYCLE
 
     When Uvicorn starts:
         - FastAPI runs the startup portion of lifespan().
         - The PostgreSQL connection pool is opened.
+        - The Gemini client is initialized and stored in app.state.
 
     While the application is running:
         - API requests use database connections from the application pool.
         - Connections are returned to the pool after each request.
+        - Services access the shared Gemini client through app.state.
 
     When Uvicorn shuts down:
         - FastAPI runs the shutdown portion of lifespan().
+        - The Gemini client is closed.
         - The connection pool is closed.
 
 ROUTE REGISTRATION
@@ -44,6 +48,7 @@ from fastapi import FastAPI, Request
 
 from backend.core.config import settings
 from backend.db.database import create_pool, open_pool, close_pool, get_connection
+from backend.llm.gemini_langchain_client import GeminiLangChainClient
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +65,8 @@ async def lifespan(app: FastAPI):
     Everything before yield runs during startup.
     Everything after yield runs during shutdown.
 
-    The connection pool is created for this application instance,
-    stored in app.state, and opened during application startup.
+    The connection pool and Gemini client are created for this
+    application instance and stored in app.state for reuse.
     """
 
     # STARTUP
@@ -74,9 +79,18 @@ async def lifespan(app: FastAPI):
     open_pool(app.state.pool)
 
     try:
-        yield
+        # Initialize the Gemini client once for this application instance.
+        # Store it in app.state so services can reuse the same client.
+        app.state.gemini_client = GeminiLangChainClient(settings)
+
+        try:
+            yield
+        finally:
+            # SHUTDOWN
+            # Close the Gemini client and release its underlying resources.
+            await app.state.gemini_client.aclose()
+
     finally:
-        # SHUTDOWN
         # Close the application's connection pool.
         close_pool(app.state.pool)
 
