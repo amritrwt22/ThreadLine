@@ -35,6 +35,7 @@ This avoids initialization as an import side effect and allows modules
 to control when and how their settings instances are created.
 """
 
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,7 +44,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # ----------------------------------------------------------
 
 class Settings(BaseSettings):
-    """Defines the configuration values required by Threadline."""
+    """Defines the configuration values required by the application."""
 
     # General application settings.
     APP_NAME: str = "Threadline"
@@ -51,6 +52,21 @@ class Settings(BaseSettings):
     # Database connection URL.
     # No default because it must be explicitly configured.
     DATABASE_URL: str
+
+    # Gemini LLM configuration.
+    # API key is optional at the Settings level so that operations
+    # not requiring Gemini (e.g. database integration tests) can
+    # initialize settings without providing Gemini credentials.
+    # GeminiLangChainClient validates that the key is configured
+    # when the LLM client is initialized.
+    GEMINI_API_KEY: SecretStr | None = None
+
+    # Gemini model identifier.
+    GEMINI_MODEL: str = "gemini-3.1-flash-lite"
+
+    # Maximum time in seconds to wait for a Gemini API request.
+    # Must be greater than zero.
+    GEMINI_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
 
     # Configuration for loading environment variables.
     model_config = SettingsConfigDict(
