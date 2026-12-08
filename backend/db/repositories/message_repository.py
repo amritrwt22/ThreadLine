@@ -135,6 +135,10 @@ FUNCTIONS
 
     update_message_status
         Mark a streaming assistant message as completed or failed.
+        
+    get_all_completed_messages
+        Retrieve all completed messages for initial LLM context construction
+        when no conversation summary exists.
 
 TRANSACTION GROUPING
 
@@ -916,3 +920,90 @@ def update_message_status(
         # rowcount is 1 when the status transition succeeded,
         # and 0 when no eligible streaming message matched.
         return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# GET ALL COMPLETED MESSAGES
+# ---------------------------------------------------------------------------
+
+def get_all_completed_messages(
+    conn: Connection,
+    conversation_id: int,
+) -> list[dict[str, Any]]:
+    """Retrieve all completed messages belonging to an active conversation.
+
+    IN
+        conn
+            An open Psycopg connection.
+
+        conversation_id
+            int, identifier of the conversation whose messages are required.
+
+    OUT
+        list[dict[str, Any]]
+
+        Each dictionary contains:
+            id               int
+            conversation_id  int
+            role             str
+            content          str
+            status           str
+            token_count      int | None
+            created_at       datetime
+
+        An empty list if no completed messages match the query.
+
+    STEPS
+        1. Select completed messages belonging to the supplied conversation.
+        2. Exclude messages belonging to soft-deleted conversations.
+        3. Return all matching messages in chronological order.
+
+    This function is intended for constructing LLM context when no
+    conversation summary exists.
+
+    Unlike get_recent_context_messages(), this function does not apply
+    a LIMIT. It retrieves the entire completed message history.
+
+    Failed and incomplete streaming messages are excluded because they
+    should not be included in LLM context.
+
+    Messages are returned in ascending ID order to preserve chronological
+    conversation history.
+
+    This function retrieves messages only. It does not retrieve summaries
+    or construct an LLM prompt.
+    """
+
+    with conn.cursor(row_factory=dict_row) as cur:
+
+        # Only completed messages are included in LLM context.
+        #
+        # The JOIN ensures that messages belonging to soft-deleted
+        # conversations are excluded.
+        #
+        # No LIMIT is applied because the entire completed history
+        # is required when a conversation has no existing summary.
+        #
+        # Ascending ID order preserves chronological message order.
+        cur.execute(
+            """
+            SELECT
+                m.id,
+                m.conversation_id,
+                m.role,
+                m.content,
+                m.status,
+                m.token_count,
+                m.created_at
+            FROM messages AS m
+            JOIN conversations AS c
+              ON c.id = m.conversation_id
+            WHERE m.conversation_id = %s
+              AND c.deleted_at IS NULL
+              AND m.status = 'completed'
+            ORDER BY m.id ASC
+            """,
+            (conversation_id,),
+        )
+
+        return cur.fetchall()
