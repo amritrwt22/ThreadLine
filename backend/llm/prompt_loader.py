@@ -1,4 +1,3 @@
-
 """
 backend/llm/prompt_loader.py
 
@@ -109,13 +108,15 @@ def get_chat_prompt() -> ChatPromptTemplate:
 
     Message structure:
         1. System instructions loaded from chat_prompt.txt.
-        2. Previous conversation messages inserted through 'history'.
-        3. Current user message inserted through 'input'.
+        2. Existing conversation summary inserted through 'summary'.
+        3. Previous conversation messages inserted through 'history'.
+        4. Current user message inserted through 'input'.
 
     Returns:
         A cached ChatPromptTemplate.
 
     Runtime variables:
+        summary: Existing conversation summary, or an empty string.
         history: Sequence of previous LangChain messages.
         input: Current user message.
     """
@@ -126,6 +127,9 @@ def get_chat_prompt() -> ChatPromptTemplate:
         # SystemMessage keeps the loaded instructions literal.
         # Braces inside the text are not interpreted as template variables.
         SystemMessage(content=system_instructions),
+
+        # Provide the existing conversation summary as historical context.
+        ("human", "Previous conversation summary:\n{summary}"),
 
         # Insert the previous conversation history at runtime.
         MessagesPlaceholder(variable_name="history"),
