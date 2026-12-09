@@ -8,6 +8,7 @@ Responsibilities:
     - Provide an asynchronous interface for model interaction:
         - ainvoke(): Generate and return a complete response.
         - astream(): Stream response chunks as they are generated.
+        - count_tokens(): Count tokens in text using Gemini's token-counting API.
     - Accept LangChain-compatible messages as input.
     - Return LangChain response objects, preserving response content and
       available usage metadata.
@@ -21,8 +22,12 @@ Design decisions:
     - Use ainvoke() for complete responses, including summarization.
     - Reserve astream() for user-facing chat responses where progressive
       delivery improves the experience.
-    - Rely on response usage metadata for token counts rather than
-      independently estimating generated token usage.
+    - Rely on response usage metadata for generated token counts rather
+      than independently estimating them.
+    - Use count_tokens() when an exact token count is required, such as
+      counting user messages or when assistant usage metadata is unavailable.
+    - Run the synchronous token-counting method in a worker thread so
+      it does not block the asynchronous event loop.
     - Rely on the integration's default retry behaviour; no custom retry
       policy is implemented.
 
@@ -30,13 +35,15 @@ Boundaries:
     - Does not construct or load prompts.
     - Does not manage conversation context or decide when summarization
       should occur.
-    - Does not independently count tokens.
+    - Does not decide when token counts are required or store token counts.
     - Does not perform database operations or persist LLM call records.
     - Does not manage chat or summarization workflows.
 
 This module isolates Gemini-specific configuration and interaction behind
 a reusable interface, keeping provider details out of the service layer.
 """
+
+import asyncio
 
 from collections.abc import AsyncIterator, Sequence
 
@@ -66,10 +73,14 @@ class GeminiLangChainClient:
                 "GEMINI_API_KEY must be configured to initialize "
                 "GeminiLangChainClient."
             )
+        
+        # Public model identifier used when recording LLM calls.
+        self.model_name: str = settings.GEMINI_MODEL
 
         # Internal LangChain model instance.
         # Used by this class's methods for model interaction.
-        # Callers should use the public ainvoke() and astream() methods.
+        # Callers should use the public ainvoke(), astream(), and
+        # count_tokens() methods.
         self._model = ChatGoogleGenerativeAI(
             model=settings.GEMINI_MODEL,
             api_key=settings.GEMINI_API_KEY.get_secret_value(),
@@ -109,6 +120,31 @@ class GeminiLangChainClient:
         async for chunk in self._model.astream(messages):
             yield chunk
 
+    async def count_tokens(self, text: str,) -> int:
+        """
+        Count the tokens present in the supplied text using Gemini.
+
+        Args:
+            text: String whose token count is required.
+
+        Returns:
+            int representing the number of tokens reported by Gemini.
+
+        The underlying LangChain get_num_tokens() method is synchronous
+        and uses Google's token-counting API.
+
+        asyncio.to_thread() runs that synchronous operation in a worker
+        thread so the FastAPI event loop is not blocked while waiting
+        for the API response.
+
+        Token-counting errors are allowed to propagate to the caller.
+        """
+
+        return await asyncio.to_thread(
+            self._model.get_num_tokens,
+            text,
+        )
+
     async def aclose(self) -> None:
         """
         Close the underlying model clients.
@@ -132,7 +168,8 @@ class GeminiLangChainClient:
 #   LangChain (ChatGoogleGenerativeAI)
 #       |
 #       | Provides a standardized model interface, message abstractions,
-#       | asynchronous invocation, streaming, and response objects.
+#       | asynchronous invocation, streaming, token counting, and
+#       | response objects.
 #       v
 #   GeminiLangChainClient (Threadline)
 #       |
@@ -141,8 +178,8 @@ class GeminiLangChainClient:
 #       v
 #   Threadline Services
 #       |
-#       | Use ainvoke() or astream() without depending directly on the
-#       | provider integration or its initialization details.
+#       | Use ainvoke(), astream(), and count_tokens() without depending
+#       | directly on the provider integration or its initialization details.
 #
 # Why introduce GeminiLangChainClient instead of using LangChain directly?
 #
@@ -162,6 +199,10 @@ class GeminiLangChainClient:
 #   3. Controlled integration:
 #      Future application-specific behaviour can be introduced here without
 #      spreading provider integration details across services.
+#
+#   4. Consistent token counting:
+#      Services use the same configured Gemini model for token counting
+#      instead of implementing provider-specific API calls themselves.
 #
 # This wrapper complements LangChain; it does not replace or duplicate
 # LangChain's model abstraction.
