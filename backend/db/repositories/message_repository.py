@@ -1,141 +1,98 @@
-
 """
 backend/db/repositories/message_repository.py
 
-The only module responsible for reading and writing message records
-in the messages table.
+The only module responsible for reading and writing records in the
+messages table.
 
 Takes message data from the application and persists it in PostgreSQL.
 
-It does not:
+RESPONSIBILITIES
+
+    - Insert and retrieve conversation messages.
+    - Retrieve completed messages for LLM context construction.
+    - Persist the final assistant response, token count and terminal status.
+    - Store token counts supplied by the service layer.
+
+BOUNDARIES
+
+This module does not:
     - Handle HTTP requests or responses.
     - Call Gemini or any other LLM.
     - Receive or process streamed tokens.
-    - Decide how frequently streaming content should be persisted.
+    - Persist intermediate response chunks.
     - Construct prompts or manage conversation context.
     - Summarize conversation history.
-    - Create or manage database connections.
-    - Manage transaction boundaries.
+    - Create database connections or manage transactions.
     - Update conversation activity timestamps.
 
-A Psycopg connection is always passed to it by the caller.
+A Psycopg connection is always passed to repository functions by the caller.
 
 TRANSACTION OWNERSHIP
 
     Repository functions execute SQL statements but never explicitly commit
     or roll back transactions.
 
-    The caller owns the transaction boundary.
+    The caller owns the transaction boundary and uses conn.transaction()
+    when multiple database operations must succeed or fail together.
 
-    When multiple repository operations must succeed or fail together,
-    the service wraps them in conn.transaction().
+    The final assistant response content, token count and terminal status
+    are persisted together. On successful completion, the service also
+    increments the conversation's unsummarized token counter in the same
+    transaction.
 
-    Examples:
+MESSAGE CREATION AND TOKEN COUNTING
 
-        # T1: Store a user message and refresh conversation activity.
+    User message:
 
-        with conn.transaction():
-            message = create_message(
-                conn,
-                conversation_id,
-                "user",
-                content,
-            )
-            update_conversation_activity(conn, conversation_id)
+        1. The service obtains the token count using Gemini's count_tokens()
+           API before persisting the message.
+        2. create_message() inserts the user message with completed status
+           and its token_count.
 
+    Assistant response lifecycle:
 
-        # T2: Create an assistant message before generation starts.
+        1. create_message() inserts an empty assistant message with
+           streaming status and a NULL token_count.
+        2. The service streams generated chunks to the frontend and
+           accumulates the complete response in memory. No database updates
+           occur while generation is in progress.
+        3. On success, the service obtains the output token count from
+           Gemini's usage metadata, falling back to count_tokens() when
+           needed, then finalizes the message as completed.
+        4. On failure, the service finalizes the message with any partial
+           content, a NULL token_count and failed status.
 
-        with conn.transaction():
-            message = create_message(
-                conn,
-                conversation_id,
-                "assistant",
-                "",
-                "streaming",
-            )
+    finalize_assistant_message() persists the content, token_count and
+    terminal status together in one UPDATE. Failed messages remain visible
+    in conversation history but are excluded from normal LLM context.
 
-
-        # T3: Persist accumulated streaming content.
-
-        with conn.transaction():
-            update_streaming_message_content(
-                conn,
-                conversation_id,
-                message_id,
-                accumulated_content,
-            )
-
-
-        # T4: Persist the final response and mark it completed.
-
-        with conn.transaction():
-            update_streaming_message_content(
-                conn,
-                conversation_id,
-                message_id,
-                final_content,
-            )
-            update_message_status(
-                conn,
-                conversation_id,
-                message_id,
-                "completed",
-            )
-
-
-        # T5: Preserve a partial response when generation fails.
-
-        with conn.transaction():
-            update_streaming_message_content(
-                conn,
-                conversation_id,
-                message_id,
-                partial_content,
-            )
-            update_message_status(
-                conn,
-                conversation_id,
-                message_id,
-                "failed",
-            )
-
-
-    This ensures that related database changes are committed together.
-
-    For example, the final assistant content and its completed status
-    must not be saved independently.
-
-    If an operation fails, the caller can roll back the entire transaction.
-
-    Conversation activity is deliberately not refreshed during assistant
-    generation, streaming updates, or failure handling. The service refreshes
-    it only when saving a new user message. Title changes are handled by
-    the conversation repository.
+    Token counts are calculated by the service and stored by the repository.
+    A NULL token_count means the count is unavailable; it does not mean zero.
 
 FUNCTIONS
 
     create_message
         Insert a new user or assistant message.
+        User messages are created as completed.
+        Assistant messages are initially created as streaming.
 
     get_message_by_id
         Fetch one message using its conversation ID and message ID.
 
     get_conversation_messages
-        Retrieve paginated conversation history in chronological order.
+        Retrieve paginated conversation history, including failed and
+        streaming messages for display in the chat interface.
 
     get_recent_context_messages
         Retrieve the latest completed messages for LLM context construction.
 
     get_messages_after_id
-        Retrieve completed messages after a conversation summary cutoff.
+        Retrieve completed messages after a conversation summary checkpoint.
 
-    update_streaming_message_content
-        Persist accumulated content for an assistant message being generated.
+    finalize_assistant_message
+        Persist the final assistant content, token count and terminal status
+        in a single guarded UPDATE.
 
-    update_message_status
-        Mark a streaming assistant message as completed or failed.
-        
     get_all_completed_messages
         Retrieve all completed messages for initial LLM context construction
         when no conversation summary exists.
@@ -143,27 +100,24 @@ FUNCTIONS
 TRANSACTION GROUPING
 
     T1  store a user message
-        create_message                  insert the user message
-        update_conversation_activity    refresh parent conversation activity
+        create_message                  insert completed user message
+        update_conversation_activity    refresh conversation activity
 
     T2  start assistant generation
-        create_message                  insert an empty streaming message
+        create_message                  insert empty streaming assistant message
 
-    T3  persist streaming progress
-        update_streaming_message_content
-                                        update accumulated response content
+    T3  finish assistant generation
+        finalize_assistant_message      save final content, token count
+                                        and completed status
+        increment_unsummarized_token_count
+                                        update conversation token counter
 
-    T4  finish assistant generation
-        update_streaming_message_content
-                                        save the final response content
-        update_message_status           mark the response completed
+    T4  handle generation failure
+        finalize_assistant_message      save partial content and failed status
 
-    T5  handle generation failure
-        update_streaming_message_content
-                                        preserve the partial response
-        update_message_status           mark the response failed
-
-    The service layer decides when these transactions begin and commit.
+    The service layer owns these transaction boundaries. On successful
+    generation, message finalization and the conversation counter increment
+    must commit or roll back together.
 
 DATABASE DESIGN
 
@@ -178,12 +132,12 @@ DATABASE DESIGN
     - created_at is generated by PostgreSQL on insertion.
     - Messages are ordered using their generated integer IDs.
     - The (conversation_id, id) index supports chronological retrieval
-      and summary cutoff queries.
+      and summary checkpoint queries.
     - Messages are preserved when a conversation is soft-deleted.
     - Normal message operations exclude soft-deleted conversations.
-    - Failed assistant messages remain available in chat history.
-    - Failed and incomplete streaming messages are excluded from LLM context.
-    - Original messages are retained even after they are summarized.
+    - Failed assistant messages remain available in chat history but are
+      excluded from LLM context.
+    - Original messages are retained even after summarization.
 
 RETURN FORMAT
 
@@ -206,7 +160,13 @@ from psycopg.rows import dict_row
 # ---------------------------------------------------------------------------
 
 
-def create_message(conn: Connection, conversation_id: int, role: str, content: str, status: str = "completed", token_count: int | None = None,
+def create_message(
+    conn: Connection,
+    conversation_id: int,
+    role: str,
+    content: str,
+    status: str = "completed",
+    token_count: int | None = None,
 ) -> int | None:
     """Insert a new message into an active conversation.
 
@@ -222,9 +182,9 @@ def create_message(conn: Connection, conversation_id: int, role: str, content: s
             Allowed values: "user" or "assistant".
 
         content
-            str, message text.
-            An empty string is allowed when creating a streaming
-            assistant message.
+            str, initial message content.
+            User messages contain the complete user input.
+            Assistant messages are initially created with empty content.
 
         status
             str, initial message status.
@@ -232,8 +192,10 @@ def create_message(conn: Connection, conversation_id: int, role: str, content: s
             Defaults to "completed".
 
         token_count
-            int | None, number of tokens in this message's content.
-            Defaults to None when the count is unavailable.
+            int | None, number of tokens in the message content.
+            User messages receive their token count before insertion.
+            Assistant messages initially use None because generation
+            has not started.
 
     OUT
         int
@@ -247,15 +209,26 @@ def create_message(conn: Connection, conversation_id: int, role: str, content: s
         2. Only insert if the parent conversation is active.
         3. RETURNING retrieves the generated message ID.
 
-    The message ID is generated by PostgreSQL through the SERIAL sequence.
-    The INSERT uses SELECT from conversations to ensure that messages
-    cannot be created through this function for soft-deleted conversations.
+    MESSAGE CREATION
 
-    If no active conversation matches, the SELECT produces no rows,
-    so fetchone() returns None.
+        User message:
+            - Insert the complete user input.
+            - Use completed status.
+            - Store its token count, calculated beforehand using
+              Gemini's count_tokens() API.
+
+        Assistant message:
+            - Insert an empty message.
+            - Use streaming status.
+            - Leave token_count as None until generation finishes.
+            - The final response content, token count and terminal status
+              are persisted together by finalize_assistant_message().
 
     Every call creates a new message. It does not update or reuse
     an existing message.
+
+    The INSERT uses SELECT from conversations to ensure that messages
+    cannot be created through this function for soft-deleted conversations.
 
     The caller decides whether this operation belongs in a larger
     transaction.
@@ -263,11 +236,8 @@ def create_message(conn: Connection, conversation_id: int, role: str, content: s
 
     with conn.cursor() as cur:
 
-        # INSERT ... SELECT ensures that the parent conversation exists
-        # and is active before inserting the message.
-        #
-        # RETURNING retrieves the generated ID without requiring
-        # a separate SELECT query.
+        # Insert only when the parent conversation exists and is active.
+        # RETURNING retrieves the generated message ID.
         cur.execute(
             """
             INSERT INTO messages (
@@ -286,7 +256,6 @@ def create_message(conn: Connection, conversation_id: int, role: str, content: s
             (role, content, status, token_count, conversation_id),
         )
 
-        # Return the generated message ID, or None if no row was inserted.
         row = cur.fetchone()
         return row[0] if row else None
 
@@ -720,16 +689,18 @@ def get_messages_after_id(
 
 
 # ---------------------------------------------------------------------------
-# UPDATE STREAMING MESSAGE CONTENT
+# FINALIZE ASSISTANT MESSAGE
 # ---------------------------------------------------------------------------
 
-def update_streaming_message_content(
+def finalize_assistant_message(
     conn: Connection,
     conversation_id: int,
     message_id: int,
     content: str,
+    status: str,
+    token_count: int | None = None,
 ) -> bool:
-    """Persist accumulated content for an assistant message being generated.
+    """Persist the final assistant response and its terminal status.
 
     IN
         conn
@@ -739,172 +710,60 @@ def update_streaming_message_content(
             int, identifier of the conversation containing the message.
 
         message_id
-            int, identifier of the assistant message being updated.
+            int, identifier of the assistant message being finalized.
 
         content
-            str, complete accumulated response content at this point
-            in generation.
-
-    OUT
-        bool
-
-        True  - The streaming assistant message was updated.
-        False - No matching active streaming assistant message existed.
-
-    STEPS
-        1. UPDATE content for the matching assistant message.
-        2. Require the message to belong to the supplied active conversation.
-        3. Require the current message status to be streaming.
-        4. Use rowcount to determine whether a message was updated.
-
-    Gemini sends response chunks progressively.
-
-    The chat service accumulates those chunks in memory and periodically
-    calls this function with the complete accumulated content.
-
-    Example:
-
-        First update:
-            "PostgreSQL indexes"
-
-        Second update:
-            "PostgreSQL indexes are data structures"
-
-        Third update:
-            "PostgreSQL indexes are data structures that speed up queries."
-
-    Each call replaces content with the latest accumulated response.
-    It does not append the new text to the existing database content.
-
-    This is intentional because the service sends the complete accumulated
-    content, not just the latest chunk.
-
-    Only assistant messages with streaming status can be updated.
-
-    This prevents:
-        - Updating user messages.
-        - Modifying already completed responses.
-        - Modifying failed responses.
-        - Updating a message through the wrong conversation.
-
-    This function does not decide how frequently updates should occur.
-    The chat service controls persistence frequency.
-
-    Updating streaming content does not refresh conversation activity.
-    The caller owns the transaction. Periodic updates can be committed
-    independently, preserving progress if a later generation step fails.
-    """
-
-    with conn.cursor() as cur:
-
-        # The JOIN ensures that the parent conversation is still active.
-        #
-        # Requiring role = 'assistant' and status = 'streaming' prevents
-        # this function from modifying user messages or terminal responses.
-        #
-        # content is replaced with the complete accumulated response.
-        cur.execute(
-            """
-            UPDATE messages AS m
-            SET content = %s
-            FROM conversations AS c
-            WHERE m.conversation_id = c.id
-              AND c.deleted_at IS NULL
-              AND m.id = %s
-              AND m.conversation_id = %s
-              AND m.role = 'assistant'
-              AND m.status = 'streaming'
-            """,
-            (content, message_id, conversation_id),
-        )
-
-        # rowcount is 1 when the streaming message was updated,
-        # and 0 when no matching message existed.
-        return cur.rowcount > 0
-
-
-# ---------------------------------------------------------------------------
-# UPDATE MESSAGE STATUS
-# ---------------------------------------------------------------------------
-
-def update_message_status(
-    conn: Connection,
-    conversation_id: int,
-    message_id: int,
-    status: str,
-) -> bool:
-    """Mark a streaming assistant message as completed or failed.
-
-    IN
-        conn
-            An open Psycopg connection. The caller owns the transaction.
-
-        conversation_id
-            int, identifier of the conversation containing the message.
-
-        message_id
-            int, identifier of the assistant message whose status changes.
+            str, final accumulated response content.
+            May contain partial content when generation fails.
 
         status
             str, final message status.
             Allowed values: "completed" or "failed".
 
+        token_count
+            int | None, final response token count.
+            Supplied for successful generation.
+            Remains None when generation fails.
+
     OUT
         bool
 
-        True  - The streaming assistant message was updated.
+        True  - The assistant message was successfully finalized.
         False - No matching active streaming assistant message existed,
-                or the supplied status was not a valid final status.
+                or the supplied status was invalid.
 
     STEPS
-        1. UPDATE the status of the matching assistant message.
-        2. Only allow transitions from streaming to completed or failed.
-        3. Use rowcount to determine whether a message was updated.
+        1. Update the final response content and token count.
+        2. Change the message status to completed or failed.
+        3. Only update messages that are currently streaming.
+        4. Use rowcount to determine whether the update succeeded.
 
-    An assistant message is initially created with streaming status.
+    The service accumulates generated response chunks in memory and calls
+    this function once after generation terminates. No intermediate response
+    chunks are persisted.
 
-    When generation succeeds:
-        streaming -> completed
+    All final message fields are persisted through a single UPDATE, ensuring
+    content, token count and status cannot become inconsistent.
 
-    When generation fails:
-        streaming -> failed
+    The streaming status condition prevents an already finalized message
+    from being updated again.
 
-    Both completed and failed are terminal states in the current MVP.
-
-    This function only updates the status. It does not modify message content.
-
-    The service should persist the latest accumulated content separately
-    using update_streaming_message_content() before changing the status.
-
-    This allows the final content update and status transition to happen
-    in the same transaction.
-
-    Failed messages retain their partial content and remain available
-    in conversation history.
-
-    They are excluded from future LLM context by the context retrieval
-    functions.
-
-    Repeated status updates are not treated as successful. Once a message
-    leaves streaming status, it cannot be changed through this function.
-
-    Changing message status does not refresh conversation activity.
+    The caller owns the transaction.
     """
 
     with conn.cursor() as cur:
 
-        # Only assistant messages currently being generated can transition
-        # to a terminal status.
+        # Only finalize assistant messages that are still streaming
+        # and belong to an active conversation.
         #
-        # The additional status condition prevents callers from changing
-        # a message back to streaming or supplying another invalid status.
-        #
-        # The database CHECK constraint provides a second layer of
-        # protection for the allowed message status values.
+        # Update content, token count and status together.
+        # The status condition prevents repeated finalization.
         cur.execute(
             """
             UPDATE messages AS m
-            SET status = %s
+            SET content = %s,
+                token_count = %s,
+                status = %s
             FROM conversations AS c
             WHERE m.conversation_id = c.id
               AND c.deleted_at IS NULL
@@ -914,11 +773,9 @@ def update_message_status(
               AND m.status = 'streaming'
               AND %s IN ('completed', 'failed')
             """,
-            (status, message_id, conversation_id, status),
+            (content, token_count, status, message_id, conversation_id, status),
         )
 
-        # rowcount is 1 when the status transition succeeded,
-        # and 0 when no eligible streaming message matched.
         return cur.rowcount > 0
 
 
@@ -1007,3 +864,357 @@ def get_all_completed_messages(
         )
 
         return cur.fetchall()
+    
+    
+# ---------------------------------------------------------------------------
+# GET MESSAGES FOR SUMMARIZATION
+# ---------------------------------------------------------------------------
+
+def get_messages_for_summarization(
+    conn: Connection,
+    conversation_id: int,
+    through_message_id: int,
+    target_token_count: int,
+) -> dict[str, Any]:
+    """Select the oldest complete exchanges for the next summary.
+
+    IN
+        conn
+            An open Psycopg connection.
+
+        conversation_id
+            int, identifier of the conversation to summarize.
+
+        through_message_id
+            int, ID of the last message already covered by the existing
+            conversation summary.
+
+        target_token_count
+            int, minimum number of unsummarized tokens to select.
+            The actual selected total may exceed this value because
+            complete user-assistant exchanges must be preserved.
+
+    OUT
+        dict[str, Any] containing:
+
+            status
+                str, one of:
+                    "selected"
+                        Messages were successfully selected.
+
+                    "missing_token_count"
+                        A message with an unknown token count was
+                        encountered before reaching the target.
+
+                    "insufficient_tokens"
+                        Not enough complete exchanges are available
+                        to reach the target.
+
+            messages
+                list[dict[str, Any]], selected messages in chronological
+                order. Empty for missing_token_count and insufficient_tokens.
+
+            total_token_count
+                int | None, combined token count of the selected messages.
+
+            last_message_id
+                int | None, ID of the last selected message.
+                This becomes the new summary checkpoint.
+
+            missing_message_id
+                int | None, ID of the message whose token count is NULL.
+
+    STEPS
+        1. Fetch messages strictly after the existing summary checkpoint.
+
+        2. Identify complete user-assistant exchanges.
+           An exchange consists of a completed user message immediately
+           followed by a completed assistant message in chronological order.
+
+        3. Calculate the combined token count of each exchange.
+
+        4. Use a cumulative SQL window function to identify the oldest
+           exchanges whose combined token count reaches the target.
+
+        5. Include the entire exchange that crosses the target rather than
+           splitting a user-assistant pair.
+
+        6. Retrieve only the selected messages, not the entire message
+           history. Return their total token count and the last message ID.
+
+    NULL TOKEN COUNT HANDLING
+
+        A NULL token_count means the token count is unknown, not zero.
+
+        If a NULL is encountered before the target is reached:
+
+            1. Stop message selection.
+            2. Return status = "missing_token_count".
+            3. Return the affected missing_message_id.
+            4. Return no messages.
+
+        The service then:
+
+            1. Calculates the missing token count using Gemini's
+               count_tokens() API.
+            2. Persists the calculated count in the messages table.
+            3. Retries this function to perform message selection again.
+
+        A NULL occurring after the target has already been reached does
+        not prevent the older selected exchanges from being returned.
+
+    INSUFFICIENT MESSAGES
+
+        If the available complete exchanges do not reach the target,
+        return status = "insufficient_tokens" and an empty message list.
+
+    EXCHANGE ORDERING
+
+        Exchanges are identified using adjacent message records in ID order.
+        This assumes only one assistant generation is active per conversation
+        at a time, so each user message is followed by its corresponding
+        assistant message.
+
+    This function only selects messages. It does not calculate missing
+    token counts, call Gemini or generate summaries.
+    """
+
+    with conn.cursor(row_factory=dict_row) as cur:
+
+        # First identify adjacent completed user-assistant messages.
+        # LEAD retrieves the next message without a separate query.
+        #
+        # The checkpoint condition excludes messages already represented
+        # in the existing summary.
+        #
+        # The running sum calculates the cumulative token count across
+        # complete exchanges in chronological order.
+        #
+        # A NULL exchange token count is ignored by SUM, but detected
+        # separately so it cannot silently produce an incorrect boundary.
+        #
+        # The boundary is the first exchange that reaches the target.
+        # If an unknown token count occurs before that boundary, selection
+        # is blocked until the service calculates and persists the count.
+        #
+        # Once the boundary is known, only the selected messages' content
+        # is retrieved. The remaining message history is not returned.
+        cur.execute(
+            """
+            WITH ordered_messages AS (
+                SELECT
+                    m.id,
+                    m.role,
+                    m.status,
+                    m.token_count,
+
+                    LEAD(m.id) OVER (ORDER BY m.id) AS next_id,
+                    LEAD(m.role) OVER (ORDER BY m.id) AS next_role,
+                    LEAD(m.status) OVER (ORDER BY m.id) AS next_status,
+                    LEAD(m.token_count) OVER (ORDER BY m.id) AS next_token_count
+
+                FROM messages AS m
+                JOIN conversations AS c
+                  ON c.id = m.conversation_id
+
+                WHERE m.conversation_id = %s
+                  AND m.id > %s
+                  AND c.deleted_at IS NULL
+            ),
+
+            exchanges AS (
+                SELECT
+                    ROW_NUMBER() OVER (ORDER BY id) AS exchange_no,
+                    id AS user_message_id,
+                    next_id AS assistant_message_id,
+
+                    CASE
+                        WHEN token_count IS NULL
+                          OR next_token_count IS NULL
+                        THEN NULL
+                        ELSE token_count::BIGINT
+                           + next_token_count::BIGINT
+                    END AS exchange_token_count,
+
+                    CASE
+                        WHEN token_count IS NULL THEN id
+                        WHEN next_token_count IS NULL THEN next_id
+                    END AS missing_message_id
+
+                FROM ordered_messages
+
+                WHERE role = 'user'
+                  AND status = 'completed'
+                  AND next_role = 'assistant'
+                  AND next_status = 'completed'
+            ),
+
+            running_exchanges AS (
+                SELECT
+                    *,
+
+                    (
+                        SUM(exchange_token_count) OVER (
+                            ORDER BY exchange_no
+                        )
+                    )::BIGINT AS running_token_count
+
+                FROM exchanges
+            ),
+
+            selection_boundary AS (
+                SELECT
+                    CASE
+                        WHEN missing.exchange_no IS NOT NULL
+                         AND (
+                             boundary.exchange_no IS NULL
+                             OR missing.exchange_no <= boundary.exchange_no
+                         )
+                        THEN 'missing_token_count'
+
+                        WHEN boundary.exchange_no IS NOT NULL
+                        THEN 'selected'
+
+                        ELSE 'insufficient_tokens'
+                    END AS selection_status,
+
+                    CASE
+                        WHEN missing.exchange_no IS NOT NULL
+                         AND (
+                             boundary.exchange_no IS NULL
+                             OR missing.exchange_no <= boundary.exchange_no
+                         )
+                        THEN missing.missing_message_id
+                    END AS missing_message_id,
+
+                    boundary.exchange_no AS boundary_exchange_no
+
+                FROM (
+                    SELECT
+                        MIN(exchange_no) AS exchange_no
+
+                    FROM running_exchanges
+
+                    WHERE running_token_count >= %s
+                ) AS boundary
+
+                LEFT JOIN LATERAL (
+                    SELECT
+                        exchange_no,
+                        missing_message_id
+
+                    FROM running_exchanges
+
+                    WHERE missing_message_id IS NOT NULL
+
+                    ORDER BY exchange_no
+                    LIMIT 1
+                ) AS missing ON TRUE
+            ),
+
+            selected_pairs AS (
+                SELECT
+                    e.*,
+
+                    (SUM(e.exchange_token_count) OVER ())::BIGINT
+                        AS total_token_count,
+
+                    MAX(e.assistant_message_id) OVER ()
+                        AS last_message_id
+
+                FROM running_exchanges AS e
+                CROSS JOIN selection_boundary AS b
+
+                WHERE b.selection_status = 'selected'
+                  AND e.exchange_no <= b.boundary_exchange_no
+            ),
+
+            selected_messages AS (
+                SELECT
+                    m.id,
+                    m.conversation_id,
+                    m.role,
+                    m.content,
+                    m.status,
+                    m.token_count,
+                    m.created_at,
+                    p.total_token_count,
+                    p.last_message_id
+
+                FROM selected_pairs AS p
+                JOIN messages AS m
+                  ON m.id = p.user_message_id
+
+                UNION ALL
+
+                SELECT
+                    m.id,
+                    m.conversation_id,
+                    m.role,
+                    m.content,
+                    m.status,
+                    m.token_count,
+                    m.created_at,
+                    p.total_token_count,
+                    p.last_message_id
+
+                FROM selected_pairs AS p
+                JOIN messages AS m
+                  ON m.id = p.assistant_message_id
+            )
+
+            SELECT
+                b.selection_status,
+
+                m.id,
+                m.conversation_id,
+                m.role,
+                m.content,
+                m.status,
+                m.token_count,
+                m.created_at,
+
+                m.total_token_count,
+                m.last_message_id,
+
+                b.missing_message_id
+
+            FROM selection_boundary AS b
+
+            LEFT JOIN selected_messages AS m
+              ON b.selection_status = 'selected'
+
+            ORDER BY m.id ASC NULLS LAST
+            """,
+            (
+                conversation_id,
+                through_message_id,
+                target_token_count,
+            ),
+        )
+
+        rows = cur.fetchall()
+        first_row = rows[0]
+
+        # A metadata-only row is returned when no messages were selected.
+        messages = [
+            {
+                "id": row["id"],
+                "conversation_id": row["conversation_id"],
+                "role": row["role"],
+                "content": row["content"],
+                "status": row["status"],
+                "token_count": row["token_count"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+            if row["id"] is not None
+        ]
+
+        return {
+            "status": first_row["selection_status"],
+            "messages": messages,
+            "total_token_count": first_row["total_token_count"],
+            "last_message_id": first_row["last_message_id"],
+            "missing_message_id": first_row["missing_message_id"],
+        }
