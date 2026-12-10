@@ -41,6 +41,24 @@ DROP TABLE IF EXISTS llm_calls, conversation_summaries, messages, conversations 
 -- explicitly when a user message is added or the conversation title changes.
 -- Assistant response completion and summary updates do not change it.
 --
+-- unsummarized_token_count stores the running sum of tokens in completed
+-- user-assistant exchanges that have not yet been covered by the latest
+-- conversation summary. It is used to determine when summarization should
+-- be triggered, avoiding the need to fetch messages and calculate their
+-- total token count on every chat turn.
+--
+-- The service increments this counter by the combined user and assistant
+-- message token counts when an assistant response successfully transitions
+-- from streaming to completed. This happens in the same transaction as
+-- assistant message completion. The updated counter is returned directly
+-- by the increment query.
+--
+-- When a new summary is successfully persisted, the service decrements this
+-- counter by the token counts of the messages covered by the new summary.
+-- Original message records remain the source of truth; this column stores
+-- their cached aggregate.
+--
+--
 -- deleted_at implements soft deletion. When a conversation is deleted from
 -- the frontend, the service layer sets deleted_at instead of physically
 -- deleting the row. This keeps the conversation and its associated messages,
@@ -52,16 +70,19 @@ DROP TABLE IF EXISTS llm_calls, conversation_summaries, messages, conversations 
 -- Authentication and user ownership are deferred to post-MVP, so there is no
 -- user_id column yet.
 
+
 CREATE TABLE conversations (
-    id          SERIAL PRIMARY KEY,
-    title       TEXT NOT NULL DEFAULT 'New Conversation',
+    id                          SERIAL PRIMARY KEY,
+    title                       TEXT NOT NULL DEFAULT 'New Conversation',
                                         -- starts generic until a title is
                                         -- generated from the first user prompt
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                                         -- bump on a new user message or title
                                         -- change so recently active threads sort first
-    deleted_at  TIMESTAMPTZ DEFAULT NULL
+    unsummarized_token_count    INTEGER NOT NULL DEFAULT 0
+                                CHECK (unsummarized_token_count >= 0),
+    deleted_at                  TIMESTAMPTZ DEFAULT NULL
                                         -- NULL means active; non-NULL means
                                         -- soft-deleted and hidden from normal
                                         -- conversation listing and retrieval
