@@ -101,7 +101,14 @@ def get_conversation_summary(conn: Connection, conversation_id: int,) -> dict[st
         return cur.fetchone()
 
 
-def upsert_conversation_summary(conn: Connection, conversation_id: int, summary: str, through_message_id: int, token_count: int | None = None,) -> dict[str, Any] | None:
+def upsert_conversation_summary(
+    conn: Connection,
+    conversation_id: int,
+    summary: str,
+    through_message_id: int,
+    expected_checkpoint: int,
+    token_count: int | None = None,
+) -> dict[str, Any] | None:
     """Create a summary or update an existing conversation summary.
 
     IN
@@ -115,8 +122,12 @@ def upsert_conversation_summary(conn: Connection, conversation_id: int, summary:
             str, generated and validated summary content.
 
         through_message_id
-            int, ID of the last completed message included in the summary.
+            int, ID of the last completed message included in the new summary.
             The message must belong to the supplied conversation.
+
+        expected_checkpoint
+            int, checkpoint originally read by the calling service.
+            Zero represents a conversation that does not yet have a summary.
 
         token_count
             int | None, token count of the generated summary.
@@ -130,21 +141,31 @@ def upsert_conversation_summary(conn: Connection, conversation_id: int, summary:
             updated_at
 
         None if the conversation is unavailable, the checkpoint is invalid,
-        or the existing summary has an equal or newer checkpoint.
+        the expected checkpoint is stale, or the new checkpoint cannot
+        advance the existing checkpoint.
 
     STEPS
         1. Lock the active conversation row.
-        2. Insert the summary if no summary exists.
-        3. Otherwise, update it only if the new checkpoint is greater
-           than the existing checkpoint.
-        4. Return the saved summary, or None if the operation was not
-           performed.
+        2. Retrieve the current summary checkpoint.
+        3. Compare it with expected_checkpoint using CAS.
+        4. Insert the summary if no summary exists, or update the existing one.
+        5. Return the saved summary, or None if the operation was not performed.
 
-    The parent conversation lock prevents a concurrent soft-delete from
-    racing with the summary save.
+    CAS (COMPARE-AND-SWAP)
+        The service supplies the checkpoint it originally read.
 
-    The checkpoint condition prevents an older summarization result from
-    overwriting a newer summary.
+        The update is allowed only when the current database checkpoint
+        still matches that expected checkpoint.
+
+        This prevents a summarization result generated from an outdated
+        summary from overwriting a newer result.
+
+        The conversation row lock ensures concurrent summary operations
+        using this repository function are serialized until the caller's
+        transaction ends.
+
+    The additional SQL condition ensures the new checkpoint always moves
+    forward.
 
     This function does not commit, roll back, or handle database exceptions.
     Transaction ownership belongs to the service layer.
@@ -153,7 +174,7 @@ def upsert_conversation_summary(conn: Connection, conversation_id: int, summary:
     with conn.cursor(row_factory=dict_row) as cur:
 
         # Lock the active conversation while its summary is being saved.
-        # The lock remains held until the caller's transaction ends.
+        # Concurrent summary operations must wait until this transaction ends.
         cur.execute(
             """
             SELECT id
@@ -168,11 +189,44 @@ def upsert_conversation_summary(conn: Connection, conversation_id: int, summary:
         if cur.fetchone() is None:
             return None
 
-        # Insert only when the checkpoint belongs to this conversation
+        # Retrieve the current summary checkpoint.
+        # The row is locked when an existing summary is found.
+        cur.execute(
+            """
+            SELECT through_message_id
+            FROM conversation_summaries
+            WHERE conversation_id = %s
+            FOR UPDATE
+            """,
+            (conversation_id,),
+        )
+
+        # Existing checkpoint, or zero when no summary exists yet.
+        current_summary = cur.fetchone()
+        current_checkpoint = (
+            current_summary["through_message_id"]
+            if current_summary is not None
+            else 0
+        )
+
+        # CAS: Save only if the checkpoint is still the one originally
+        # read by the calling service.
+        #
+        # Example:
+        #   Expected checkpoint = 10
+        #   Current checkpoint  = 30
+        #
+        # Another summarization job has already advanced the summary.
+        # This result is stale, so it must not overwrite the newer summary.
+        if current_checkpoint != expected_checkpoint:
+            return None
+
+        # Insert only when the new checkpoint belongs to this conversation
         # and references a completed message.
         #
         # ON CONFLICT handles existing summaries. The WHERE condition
-        # prevents the checkpoint from moving backwards or staying equal.
+        # provides an additional safeguard against equal or backward
+        # checkpoint updates.
         cur.execute(
             """
             INSERT INTO conversation_summaries (
