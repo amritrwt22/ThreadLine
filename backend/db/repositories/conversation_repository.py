@@ -76,6 +76,13 @@ FUNCTIONS
 
     delete_conversation
         Soft-delete a conversation while preserving its dependent records.
+    
+    increment_unsummarized_token_count
+        Atomically increment the cached unsummarized token count and return
+        the updated value.
+
+    decrement_unsummarized_token_count
+        Decrement the cached count after successful summarization.
 
 TRANSACTION GROUPING
 
@@ -111,6 +118,8 @@ DATABASE DESIGN
     - Messages, summaries and LLM call history remain stored after deletion.
     - Normal repository retrieval excludes soft-deleted conversations.
     - ON DELETE CASCADE remains a database-level safeguard for physical deletion.
+    - unsummarized_token_count stores the running token total of messages
+      not yet covered by the latest conversation summary.
 
 RETURN FORMAT
 
@@ -529,4 +538,110 @@ def delete_conversation(conn: Connection, conversation_id: int,) -> bool:
 
         # rowcount is 1 when an active conversation was soft-deleted,
         # and 0 when it did not exist or was already deleted.
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# INCREMENT UNSUMMARIZED TOKEN COUNT
+# ---------------------------------------------------------------------------
+
+def increment_unsummarized_token_count(
+    conn: Connection,
+    conversation_id: int,
+    token_count: int,
+) -> int | None:
+    """Increment the cached token count for an active conversation.
+
+    IN
+        conn
+            An open Psycopg connection. The caller owns the transaction.
+
+        conversation_id
+            int, identifier of the conversation to update.
+
+        token_count
+            int, number of tokens to add to the running total.
+
+    OUT
+        int
+            The updated unsummarized token count.
+
+        None if no active conversation exists with the supplied ID.
+
+    STEPS
+        1. Atomically increment unsummarized_token_count.
+        2. RETURNING retrieves the updated count.
+
+    RETURNING avoids a separate SELECT query.
+
+    The caller should execute this in the same transaction as assistant
+    message completion to ensure both operations succeed or fail together.
+    """
+
+    with conn.cursor() as cur:
+
+        cur.execute(
+            """
+            UPDATE conversations
+            SET unsummarized_token_count = unsummarized_token_count + %s
+            WHERE id = %s
+              AND deleted_at IS NULL
+            RETURNING unsummarized_token_count
+            """,
+            (token_count, conversation_id),
+        )
+
+        row = cur.fetchone()
+        return row[0] if row else None
+    
+    
+    # ---------------------------------------------------------------------------
+# DECREMENT UNSUMMARIZED TOKEN COUNT
+# ---------------------------------------------------------------------------
+
+def decrement_unsummarized_token_count(
+    conn: Connection,
+    conversation_id: int,
+    token_count: int,
+) -> bool:
+    """Decrement the cached token count after successful summarization.
+
+    IN
+        conn
+            An open Psycopg connection. The caller owns the transaction.
+
+        conversation_id
+            int, identifier of the conversation to update.
+
+        token_count
+            int, total tokens covered by the newly persisted summary.
+
+    OUT
+        bool
+
+        True  - The counter was successfully decremented.
+        False - No active conversation matched or the counter was insufficient.
+
+    STEPS
+        1. Subtract token_count from unsummarized_token_count.
+        2. Ensure the counter cannot become negative.
+        3. Use rowcount to determine whether the update succeeded.
+
+    The caller should execute this in the same transaction as summary
+    persistence and checkpoint advancement.
+    """
+
+    with conn.cursor() as cur:
+
+        cur.execute(
+            """
+            UPDATE conversations
+            SET unsummarized_token_count = unsummarized_token_count - %s
+            WHERE id = %s
+              AND deleted_at IS NULL
+              AND unsummarized_token_count >= %s
+            """,
+            (token_count, conversation_id, token_count),
+        )
+
         return cur.rowcount > 0
