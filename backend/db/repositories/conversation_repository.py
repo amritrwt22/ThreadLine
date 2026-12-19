@@ -83,24 +83,43 @@ FUNCTIONS
 
     decrement_unsummarized_token_count
         Decrement the cached count after successful summarization.
+        
+    lock_active_conversation
+        Lock an active conversation row and retrieve its current latest_turn_id.
+
+    update_latest_turn_id
+        Update the latest accepted turn ID of an active conversation.
 
 TRANSACTION GROUPING
 
-    T1  create a conversation
-        create_conversation             insert the conversation
-        create_message                  insert its first user message
-        update_conversation_activity    refresh its activity timestamp
+    T1  accept and persist a chat turn
+        lock_active_conversation       lock the active conversation row
+        validate expected turn ID     reject stale tabs
+        check active generation       reject if another response is streaming
+        create_message                 insert completed user message
+        create_message                 insert streaming assistant placeholder
+                                       using the same turn_id
+        update_latest_turn_id          advance the conversation head
+        update_conversation_activity   refresh conversation activity
 
-    T2  store a new user message
-        create_message                  insert the user message
-        update_conversation_activity    refresh the parent conversation
+        All operations happen in one transaction.
+        Commit before starting Gemini generation.
 
-    T3  rename a conversation
+    T2  finish assistant generation
+        finalize_assistant_message     save final response and token count
+        increment_unsummarized_token_count
+                                        update conversation token counter
+
+    T3  handle generation failure
+        finalize_assistant_message     save partial content and failed status
+
+    T4  rename a conversation
         update_conversation_title       update title and activity timestamp
 
-    T4  delete a conversation
-        delete_conversation             set deleted_at and updated_at
-                                        without physically deleting the row
+    T5  delete a conversation
+        delete_conversation             soft-delete the conversation
+
+    The service layer owns all transaction boundaries.
 
     The service layer decides when these transactions begin and commit.
     Read operations do not require multiple repository operations.
@@ -120,6 +139,11 @@ DATABASE DESIGN
     - ON DELETE CASCADE remains a database-level safeguard for physical deletion.
     - unsummarized_token_count stores the running token total of messages
       not yet covered by the latest conversation summary.
+    
+    - latest_turn_id stores the ID of the latest accepted chat turn.
+    - latest_turn_id is NULL when a conversation has no accepted turns.
+    - The conversation head advances when T1 commits.
+    - The head does not revert when assistant generation fails.
 
 RETURN FORMAT
 
@@ -199,7 +223,10 @@ def create_conversation(conn: Connection, title: str = "New Conversation",) -> d
 # GET CONVERSATION
 # ---------------------------------------------------------------------------
 
-def get_conversation(conn: Connection, conversation_id: int,) -> dict[str, Any] | None:
+def get_conversation(
+    conn: Connection,
+    conversation_id: int,
+) -> dict[str, Any] | None:
     """Fetch one active conversation using its unique identifier.
 
     IN
@@ -211,28 +238,30 @@ def get_conversation(conn: Connection, conversation_id: int,) -> dict[str, Any] 
 
     OUT
         dict[str, Any] containing:
-            id          int
-            title       str
-            created_at  datetime
-            updated_at  datetime
+            id               int
+            title            str
+            created_at       datetime
+            updated_at       datetime
+            latest_turn_id   int | None
 
         None if no active conversation exists with the supplied ID.
 
     STEPS
-      1. SELECT the active conversation matching the supplied ID.
-      2. Return the row as a dictionary, or None if no row matched.
+        1. SELECT the active conversation matching the supplied ID.
+        2. Retrieve its metadata and latest accepted turn ID.
+        3. Return the row as a dictionary, or None if no row matched.
 
     Soft-deleted conversations are treated as unavailable during normal
     retrieval, even though their rows remain in the database.
 
+    latest_turn_id identifies the latest accepted chat turn, including
+    turns whose assistant message is still streaming or has failed.
+
+    The frontend uses this value as expected_previous_turn_id when
+    submitting the next message.
+
     Only conversation metadata is retrieved here.
-
     Messages belong to the message repository and are fetched separately.
-    This keeps conversation metadata and message history responsibilities
-    isolated.
-
-    The ID is passed as a query parameter rather than interpolated into
-    SQL, so Psycopg handles its parameter binding.
     """
 
     with conn.cursor(row_factory=dict_row) as cur:
@@ -240,9 +269,17 @@ def get_conversation(conn: Connection, conversation_id: int,) -> dict[str, Any] 
         # The primary key guarantees that at most one row can match.
         # The deleted_at condition hides soft-deleted conversations from
         # normal application retrieval.
+        #
+        # latest_turn_id gives the frontend the current conversation head
+        # for stale-tab validation on its next message submission.
         cur.execute(
             """
-            SELECT id, title, created_at, updated_at
+            SELECT
+                id,
+                title,
+                created_at,
+                updated_at,
+                latest_turn_id
             FROM conversations
             WHERE id = %s
               AND deleted_at IS NULL
@@ -250,7 +287,6 @@ def get_conversation(conn: Connection, conversation_id: int,) -> dict[str, Any] 
             (conversation_id,),
         )
 
-        # fetchone() returns a dictionary when a row exists, otherwise None.
         return cur.fetchone()
 
 
@@ -595,7 +631,7 @@ def increment_unsummarized_token_count(
         return row[0] if row else None
     
     
-    # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # DECREMENT UNSUMMARIZED TOKEN COUNT
 # ---------------------------------------------------------------------------
 
@@ -644,4 +680,142 @@ def decrement_unsummarized_token_count(
             (token_count, conversation_id, token_count),
         )
 
+        return cur.rowcount > 0
+    
+    
+# ---------------------------------------------------------------------------
+# LOCK ACTIVE CONVERSATION
+# ---------------------------------------------------------------------------
+
+def lock_active_conversation(
+    conn: Connection,
+    conversation_id: int,
+) -> dict[str, Any] | None:
+    """Lock an active conversation and retrieve its current turn head.
+
+    IN
+        conn
+            An open Psycopg connection.
+            The caller owns the transaction.
+
+        conversation_id
+            int, identifier of the conversation to lock.
+
+    OUT
+        dict[str, Any] containing:
+            id               int
+            latest_turn_id   int | None
+
+        None if the conversation does not exist or is soft-deleted.
+
+    STEPS
+        1. SELECT the active conversation matching the supplied ID.
+        2. Acquire a row-level lock using SELECT ... FOR UPDATE.
+        3. Retrieve the conversation ID and its current latest_turn_id.
+        4. Return the row, or None if no active conversation matched.
+
+    IMPORTANT
+
+    This function must be called inside the transaction that will accept
+    the new chat turn.
+
+    PostgreSQL holds the row-level lock until the caller's transaction
+    commits or rolls back.
+
+    Concurrent requests attempting to lock the same conversation must wait.
+    After acquiring the lock, a waiting request sees the latest committed
+    conversation state.
+
+    Locking only the requested conversation allows operations on different
+    conversations to proceed independently.
+
+    This function only acquires the lock and retrieves conversation data.
+    Expected-turn validation and transaction management belong to the
+    service layer.
+    """
+
+    with conn.cursor(row_factory=dict_row) as cur:
+
+        # Lock the active conversation row so another T1 transaction
+        # cannot simultaneously validate and accept a turn for it.
+        #
+        # Retrieve latest_turn_id in the same query so the service can
+        # validate the submitting tab's expected conversation head.
+        cur.execute(
+            """
+            SELECT id, latest_turn_id
+            FROM conversations
+            WHERE id = %s
+              AND deleted_at IS NULL
+            FOR UPDATE
+            """,
+            (conversation_id,),
+        )
+
+        return cur.fetchone()
+    
+# ---------------------------------------------------------------------------
+# UPDATE LATEST TURN ID
+# ---------------------------------------------------------------------------
+
+def update_latest_turn_id(
+    conn: Connection,
+    conversation_id: int,
+    turn_id: int,
+) -> bool:
+    """Update the latest accepted turn ID of an active conversation.
+
+    IN
+        conn
+            An open Psycopg connection.
+            The caller owns the transaction.
+
+        conversation_id
+            int, identifier of the conversation to update.
+
+        turn_id
+            int, identifier of the newly accepted chat turn.
+
+    OUT
+        bool
+
+        True  - The conversation's latest_turn_id was updated.
+        False - No active conversation matched the supplied ID.
+
+    STEPS
+        1. UPDATE latest_turn_id for the matching active conversation.
+        2. Use rowcount to determine whether the update succeeded.
+
+    This function is called during T1 after the user and assistant
+    messages belonging to the new turn have been inserted.
+
+    The conversation row must already be locked through
+    lock_active_conversation() before this function is called.
+
+    The service validates expected_previous_turn_id against the locked
+    conversation head before advancing it.
+
+    This function does not refresh updated_at.
+    Conversation activity is updated separately through
+    update_conversation_activity().
+
+    The caller owns the transaction. The head update and both message
+    insertions must commit or roll back together.
+    """
+
+    with conn.cursor() as cur:
+
+        # Advance the conversation head to the newly accepted turn.
+        # Keep this update in T1 with both message insertions.
+        cur.execute(
+            """
+            UPDATE conversations
+            SET latest_turn_id = %s
+            WHERE id = %s
+              AND deleted_at IS NULL
+            """,
+            (turn_id, conversation_id),
+        )
+        
+        # cur.rowcount is number of database rows affected by the query. 
         return cur.rowcount > 0
