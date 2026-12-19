@@ -53,37 +53,35 @@ TRANSACTION OWNERSHIP
 
 TRANSACTION GROUPING
 
-    T1  persist a successful chat response
-        update_streaming_message_content
-                                        save the final assistant response
-        update_message_status           mark the response completed
-        create_llm_call                  record successful LLM call metadata
+    T1 - Initial chat-turn persistence
+        create_message                  create completed user message
+        create_message                  create streaming assistant placeholder
+        update_latest_turn_id           advance conversation head
+        update_conversation_activity    update conversation activity
 
-    T2  handle a failed chat response
-        update_streaming_message_content
-                                        preserve the partial response
-        update_message_status           mark the response failed
-        create_llm_call                  record failed LLM call metadata
+    T2 - Successful chat completion
+        finalize_assistant_message     save completed assistant response
+        create_llm_call                record successful chat invocation
+        increment_unsummarized_token_count
+                                        update summarization counter
 
-    T3  persist a generated conversation summary
-        upsert_conversation_summary      save the generated summary
-        create_llm_call                  record successful summarization metadata
+    T3 - Failed or cancelled chat completion
+        finalize_assistant_message     preserve partial response and mark failed
+        create_llm_call                record failed invocation where applicable
 
-    T4  handle failed summarization
-        create_llm_call                  record failed summarization metadata
-                                        without modifying the existing summary
+    T4 - Successful summarization
+        persist summary                save updated summary and checkpoint
+        create_llm_call                record successful summarization invocation
+        decrement unsummarized counter update cached token counter
 
-    The service layer decides when these transactions begin and commit.
+    Failed summarization
+        create_llm_call                record failed summarization invocation
+                                        without modifying summary state
 
-    Related database changes must succeed or fail together. For example,
-    a completed assistant message must not be committed without its
-    corresponding successful LLM call record.
-
-    Repository return values must be checked by the service layer.
-    Returning None or False does not automatically roll back a transaction.
-
-    If a required operation fails, the caller must raise an exception
-    to roll back the entire transaction.
+    The service layer owns all transaction boundaries.
+    Repository functions execute SQL and return results.
+    Required repository failures must raise exceptions in the
+    calling service so the complete transaction rolls back.
 """
 
 from typing import Any
@@ -92,9 +90,18 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 
 
-def create_llm_call(conn: Connection, conversation_id: int, call_type: str, model: str,
-    status: str, message_id: int | None = None, input_tokens: int | None = None,
-    output_tokens: int | None = None, error_message: str | None = None,) -> int | None:
+def create_llm_call(
+    conn: Connection,
+    conversation_id: int,
+    call_type: str,
+    model: str,
+    status: str,
+    message_id: int | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    error_message: str | None = None,
+    total_tokens: int | None = None,
+) -> int | None:
     """Insert a record for a successful or failed LLM call.
 
     The conversation must exist and must not be soft-deleted.
@@ -128,6 +135,11 @@ def create_llm_call(conn: Connection, conversation_id: int, call_type: str, mode
 
         error_message: Optional description of the failure. Normally
                        provided for failed calls.
+
+        total_tokens: Total number of tokens reported by the provider.
+                      NULL when usage information is unavailable.
+                      This value is stored as reported and is not
+                      calculated from input_tokens and output_tokens.
 
     OUT:
         int | None:
@@ -168,12 +180,14 @@ def create_llm_call(conn: Connection, conversation_id: int, call_type: str, mode
                 model,
                 input_tokens,
                 output_tokens,
+                total_tokens,
                 status,
                 error_message
             )
             SELECT
                 ac.id,
                 m.id,
+                %s,
                 %s,
                 %s,
                 %s,
@@ -195,6 +209,7 @@ def create_llm_call(conn: Connection, conversation_id: int, call_type: str, mode
                 model,
                 input_tokens,
                 output_tokens,
+                total_tokens,
                 status,
                 error_message,
                 message_id,
@@ -241,6 +256,7 @@ def get_conversation_llm_calls(
                 model
                 input_tokens
                 output_tokens
+                total_tokens
                 status
                 error_message
                 created_at
@@ -271,6 +287,7 @@ def get_conversation_llm_calls(
                 lc.model,
                 lc.input_tokens,
                 lc.output_tokens,
+                lc.total_tokens,
                 lc.status,
                 lc.error_message,
                 lc.created_at
@@ -330,6 +347,10 @@ def get_conversation_token_usage(
                                      successful calls, or None when
                                      the complete total cannot be
                                      determined.
+
+                total_tokens: Sum of provider-reported total tokens
+                              from successful calls, or None when
+                              the complete total cannot be determined.
 
             Returns None when the conversation does not exist or
             has been soft-deleted.
@@ -409,7 +430,25 @@ def get_conversation_token_usage(
                     )
 
                     ELSE NULL
-                END AS total_output_tokens
+                END AS total_output_tokens,
+
+                CASE
+                    WHEN COUNT(lc.id) FILTER (
+                        WHERE lc.status = 'success'
+                    ) = 0
+                    THEN NULL
+
+                    WHEN COUNT(lc.total_tokens) FILTER (
+                        WHERE lc.status = 'success'
+                    ) = COUNT(lc.id) FILTER (
+                        WHERE lc.status = 'success'
+                    )
+                    THEN SUM(lc.total_tokens) FILTER (
+                        WHERE lc.status = 'success'
+                    )
+
+                    ELSE NULL
+                END AS total_tokens
 
             FROM active_conversation AS ac
             LEFT JOIN llm_calls AS lc
