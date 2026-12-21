@@ -595,8 +595,9 @@ def get_messages_after_id(
     conn: Connection,
     conversation_id: int,
     through_message_id: int,
+    before_message_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve completed messages after a conversation summary cutoff.
+    """Retrieve completed messages between two message-ID boundaries.
 
     IN
         conn
@@ -607,6 +608,13 @@ def get_messages_after_id(
 
         through_message_id
             int, ID of the last message included in the existing summary.
+
+        before_message_id
+            int | None, optional exclusive upper boundary. When supplied,
+            only messages with IDs less than this value are returned.
+            For chat context, pass the current user message ID so that
+            message is not duplicated in history; the prompt supplies it
+            separately as the current input.
 
     OUT
         list[dict[str, Any]]
@@ -625,8 +633,10 @@ def get_messages_after_id(
     STEPS
         1. Select messages belonging to the supplied active conversation.
         2. Exclude messages whose IDs are at or before the summary cutoff.
-        3. Exclude failed and incomplete streaming messages.
-        4. Return the remaining messages in chronological order.
+        3. If before_message_id is supplied, exclude that message and all
+           later messages.
+        4. Exclude failed and incomplete streaming messages.
+        5. Return the remaining messages in chronological order.
 
     This function supports the summary-based context management strategy.
 
@@ -652,6 +662,10 @@ def get_messages_after_id(
         id > through_message_id
             Created after the summary cutoff. Eligible for retrieval.
 
+        id >= before_message_id
+            The current input or a later message. Excluded when an upper
+            boundary is supplied.
+
     Original messages are never deleted after summarization.
 
     Failed and incomplete streaming messages are excluded because they
@@ -664,14 +678,15 @@ def get_messages_after_id(
     with conn.cursor(row_factory=dict_row) as cur:
 
         # The composite index on (conversation_id, id) supports filtering
-        # by conversation and retrieving messages after a particular ID.
+        # by conversation and the summary checkpoint.
         #
         # The strict greater-than condition prevents messages already
         # represented in the summary from being included again.
         #
+        # The optional strict upper bound keeps the newly accepted user
+        # message out of history because the prompt supplies it separately.
         # Only completed messages are eligible for LLM context.
-        cur.execute(
-            """
+        query = """
             SELECT
                 m.id,
                 m.conversation_id,
@@ -687,10 +702,15 @@ def get_messages_after_id(
               AND c.deleted_at IS NULL
               AND m.id > %s
               AND m.status = 'completed'
-            ORDER BY m.id ASC
-            """,
-            (conversation_id, through_message_id),
-        )
+        """
+        parameters = (conversation_id, through_message_id)
+
+        if before_message_id is not None:
+            query += "\n              AND m.id < %s"
+            parameters += (before_message_id,)
+
+        query += "\n            ORDER BY m.id ASC"
+        cur.execute(query, parameters)
 
         return cur.fetchall()
 
@@ -795,8 +815,9 @@ def finalize_assistant_message(
 def get_all_completed_messages(
     conn: Connection,
     conversation_id: int,
+    before_message_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve all completed messages belonging to an active conversation.
+    """Retrieve completed messages before an optional message-ID boundary.
 
     IN
         conn
@@ -804,6 +825,13 @@ def get_all_completed_messages(
 
         conversation_id
             int, identifier of the conversation whose messages are required.
+
+        before_message_id
+            int | None, optional exclusive upper boundary. When supplied,
+            only messages with IDs less than this value are returned.
+            For chat context, pass the current user message ID so that
+            message is not duplicated in history; the prompt supplies it
+            separately as the current input.
 
     OUT
         list[dict[str, Any]]
@@ -822,13 +850,16 @@ def get_all_completed_messages(
     STEPS
         1. Select completed messages belonging to the supplied conversation.
         2. Exclude messages belonging to soft-deleted conversations.
-        3. Return all matching messages in chronological order.
+        3. If before_message_id is supplied, exclude that message and all
+           later messages.
+        4. Return all matching messages in chronological order.
 
     This function is intended for constructing LLM context when no
     conversation summary exists.
 
     Unlike get_recent_context_messages(), this function does not apply
-    a LIMIT. It retrieves the entire completed message history.
+    a LIMIT. Without before_message_id, it retrieves the entire completed
+    message history. With the boundary, it retrieves only earlier messages.
 
     Failed and incomplete streaming messages are excluded because they
     should not be included in LLM context.
@@ -847,12 +878,13 @@ def get_all_completed_messages(
         # The JOIN ensures that messages belonging to soft-deleted
         # conversations are excluded.
         #
-        # No LIMIT is applied because the entire completed history
-        # is required when a conversation has no existing summary.
+        # No LIMIT is applied because all eligible completed history is
+        # required when a conversation has no summary.
         #
+        # The optional strict upper bound excludes the current user message,
+        # which the prompt supplies separately as its input.
         # Ascending ID order preserves chronological message order.
-        cur.execute(
-            """
+        query = """
             SELECT
                 m.id,
                 m.conversation_id,
@@ -867,10 +899,15 @@ def get_all_completed_messages(
             WHERE m.conversation_id = %s
               AND c.deleted_at IS NULL
               AND m.status = 'completed'
-            ORDER BY m.id ASC
-            """,
-            (conversation_id,),
-        )
+        """
+        parameters = (conversation_id,)
+
+        if before_message_id is not None:
+            query += "\n              AND m.id < %s"
+            parameters += (before_message_id,)
+
+        query += "\n            ORDER BY m.id ASC"
+        cur.execute(query, parameters)
 
         return cur.fetchall()
 

@@ -65,7 +65,10 @@ def _convert_message_records(records: list[dict[str, Any]],) -> list[BaseMessage
     return messages
 
 
-def build_chat_context(conn: Connection, conversation_id: int,
+def build_chat_context(
+    conn: Connection,
+    conversation_id: int,
+    before_message_id: int,
 ) -> dict[str, str | list[BaseMessage]]:
     """Build the conversation context required for a chat LLM request.
 
@@ -75,6 +78,12 @@ def build_chat_context(conn: Connection, conversation_id: int,
 
         conversation_id
             int, identifier of the conversation whose context is required.
+
+        before_message_id
+            int, ID of the current user message for this chat turn.
+            It is an exclusive upper boundary: the current message and
+            any later messages are excluded from history because the
+            current input is supplied separately to the chat prompt.
 
     OUT
         dict containing:
@@ -89,9 +98,10 @@ def build_chat_context(conn: Connection, conversation_id: int,
 
     STEPS
         1. Retrieve the existing conversation summary.
-        2. If no summary exists, retrieve all completed messages.
+        2. If no summary exists, retrieve completed messages before
+           before_message_id.
         3. If a summary exists, retrieve completed messages after its
-           through_message_id checkpoint.
+           through_message_id checkpoint and before before_message_id.
         4. Convert the retrieved records into LangChain messages.
         5. Return the summary and message history separately.
 
@@ -109,24 +119,27 @@ def build_chat_context(conn: Connection, conversation_id: int,
     summary_record = get_conversation_summary(conn, conversation_id)
 
     if summary_record is None:
-        # No summary exists, so retrieve the entire completed conversation.
+        # No summary exists, so retrieve completed history strictly before
+        # the current user message, which the prompt receives separately.
         summary = ""
 
         message_records = get_all_completed_messages(
             conn,
             conversation_id,
+            before_message_id=before_message_id,
         )
 
     else:
         # Keep the summary separate from the actual message history.
         summary = summary_record["summary"]
 
-        # Retrieve only completed messages not already represented
-        # in the existing summary.
+        # Retrieve completed messages after the summary checkpoint but
+        # strictly before the current user message.
         message_records = get_messages_after_id(
             conn,
             conversation_id,
             summary_record["through_message_id"],
+            before_message_id=before_message_id,
         )
 
     # Convert database records into LangChain HumanMessage and AIMessage
