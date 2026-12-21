@@ -597,7 +597,7 @@ def get_messages_after_id(
     through_message_id: int,
     before_message_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve completed messages between two message-ID boundaries.
+    """Retrieve completed turn pairs between two message-ID boundaries.
 
     IN
         conn
@@ -628,15 +628,16 @@ def get_messages_after_id(
             token_count      int | None
             created_at       datetime
 
-        An empty list if no completed messages exist after the cutoff.
+        An empty list if no complete user-assistant turns exist in range.
 
     STEPS
         1. Select messages belonging to the supplied active conversation.
         2. Exclude messages whose IDs are at or before the summary cutoff.
         3. If before_message_id is supplied, exclude that message and all
            later messages.
-        4. Exclude failed and incomplete streaming messages.
-        5. Return the remaining messages in chronological order.
+        4. Include messages only when the matching opposite-role message
+           with the same turn_id is also completed and within both bounds.
+        5. Return the complete turns in chronological message order.
 
     This function supports the summary-based context management strategy.
 
@@ -668,8 +669,9 @@ def get_messages_after_id(
 
     Original messages are never deleted after summarization.
 
-    Failed and incomplete streaming messages are excluded because they
-    should not be included in future LLM context.
+    A turn is eligible only when exactly one completed user message and one
+    completed assistant message share its turn_id. This excludes the user
+    message of a failed or still-streaming turn from future LLM context.
 
     This function does not generate or update summaries. That responsibility
     belongs to the chat service and summary repository.
@@ -683,9 +685,10 @@ def get_messages_after_id(
         # The strict greater-than condition prevents messages already
         # represented in the summary from being included again.
         #
-        # The optional strict upper bound keeps the newly accepted user
-        # message out of history because the prompt supplies it separately.
-        # Only completed messages are eligible for LLM context.
+        # A message is eligible only when its matching opposite-role
+        # message in the same turn is also completed and inside the summary
+        # and current-input boundaries. This prevents a cutoff from
+        # returning only one side of a turn.
         query = """
             SELECT
                 m.id,
@@ -702,12 +705,31 @@ def get_messages_after_id(
               AND c.deleted_at IS NULL
               AND m.id > %s
               AND m.status = 'completed'
+              AND EXISTS (
+                  SELECT 1
+                  FROM messages AS paired
+                  WHERE paired.conversation_id = m.conversation_id
+                    AND paired.turn_id = m.turn_id
+                    AND paired.role <> m.role
+                    AND paired.status = 'completed'
+                    AND paired.id > %s
         """
-        parameters = (conversation_id, through_message_id)
+        parameters = (
+            conversation_id,
+            through_message_id,
+            through_message_id,
+        )
 
         if before_message_id is not None:
-            query += "\n              AND m.id < %s"
-            parameters += (before_message_id,)
+            query += """
+                    AND m.id < %s
+                    AND paired.id < %s
+            """
+            parameters += (before_message_id, before_message_id)
+
+        query += """
+              )
+        """
 
         query += "\n            ORDER BY m.id ASC"
         cur.execute(query, parameters)
@@ -817,7 +839,7 @@ def get_all_completed_messages(
     conversation_id: int,
     before_message_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Retrieve completed messages before an optional message-ID boundary.
+    """Retrieve complete completed-turn pairs before an optional boundary.
 
     IN
         conn
@@ -845,21 +867,25 @@ def get_all_completed_messages(
             token_count      int | None
             created_at       datetime
 
-        An empty list if no completed messages match the query.
+        An empty list if no complete user-assistant turns match the query.
 
     STEPS
         1. Select completed messages belonging to the supplied conversation.
         2. Exclude messages belonging to soft-deleted conversations.
-        3. If before_message_id is supplied, exclude that message and all
-           later messages.
-        4. Return all matching messages in chronological order.
+        3. Include messages only when the matching opposite-role message
+           with the same turn_id is also completed and before the boundary.
+        4. Return complete turns in chronological message order.
 
     This function is intended for constructing LLM context when no
     conversation summary exists.
 
+    A turn is eligible only when exactly one completed user message and one
+    completed assistant message share its turn_id. Failed and incomplete
+    turns remain in full history but are excluded from LLM context.
+
     Unlike get_recent_context_messages(), this function does not apply
-    a LIMIT. Without before_message_id, it retrieves the entire completed
-    message history. With the boundary, it retrieves only earlier messages.
+    a LIMIT. Without before_message_id, it retrieves all eligible turns.
+    With the boundary, it retrieves only turns before that message ID.
 
     Failed and incomplete streaming messages are excluded because they
     should not be included in LLM context.
@@ -873,16 +899,17 @@ def get_all_completed_messages(
 
     with conn.cursor(row_factory=dict_row) as cur:
 
-        # Only completed messages are included in LLM context.
-        #
         # The JOIN ensures that messages belonging to soft-deleted
         # conversations are excluded.
+        #
+        # Requiring a completed counterpart with the same turn_id prevents
+        # unmatched user messages from failed turns entering model context.
         #
         # No LIMIT is applied because all eligible completed history is
         # required when a conversation has no summary.
         #
-        # The optional strict upper bound excludes the current user message,
-        # which the prompt supplies separately as its input.
+        # The optional boundary applies to both messages in the pair, so the
+        # history never contains only one side of a turn.
         # Ascending ID order preserves chronological message order.
         query = """
             SELECT
@@ -899,12 +926,26 @@ def get_all_completed_messages(
             WHERE m.conversation_id = %s
               AND c.deleted_at IS NULL
               AND m.status = 'completed'
+              AND EXISTS (
+                  SELECT 1
+                  FROM messages AS paired
+                  WHERE paired.conversation_id = m.conversation_id
+                    AND paired.turn_id = m.turn_id
+                    AND paired.role <> m.role
+                    AND paired.status = 'completed'
         """
         parameters = (conversation_id,)
 
         if before_message_id is not None:
-            query += "\n              AND m.id < %s"
-            parameters += (before_message_id,)
+            query += """
+                    AND m.id < %s
+                    AND paired.id < %s
+            """
+            parameters += (before_message_id, before_message_id)
+
+        query += """
+              )
+        """
 
         query += "\n            ORDER BY m.id ASC"
         cur.execute(query, parameters)
@@ -974,9 +1015,8 @@ def get_messages_for_summarization(
     STEPS
         1. Fetch messages strictly after the existing summary checkpoint.
 
-        2. Identify complete user-assistant exchanges.
-           An exchange consists of a completed user message immediately
-           followed by a completed assistant message in chronological order.
+        2. Identify complete user-assistant turns by matching their shared
+           turn_id. Both messages must be completed.
 
         3. Calculate the combined token count of each exchange.
 
@@ -1015,12 +1055,10 @@ def get_messages_for_summarization(
         If the available complete exchanges do not reach the target,
         return status = "insufficient_tokens" and an empty message list.
 
-    EXCHANGE ORDERING
+    TURN ORDERING
 
-        Exchanges are identified using adjacent message records in ID order.
-        This assumes only one assistant generation is active per conversation
-        at a time, so each user message is followed by its corresponding
-        assistant message.
+        Turns are ordered by their user message ID. Pairing uses turn_id,
+        not adjacency, so unrelated or failed rows cannot shift a pair.
 
     This function only selects messages. It does not calculate missing
     token counts, call Gemini or generate summaries.
@@ -1028,14 +1066,12 @@ def get_messages_for_summarization(
 
     with conn.cursor(row_factory=dict_row) as cur:
 
-        # First identify adjacent completed user-assistant messages.
-        # LEAD retrieves the next message without a separate query.
-        #
-        # The checkpoint condition excludes messages already represented
-        # in the existing summary.
+        # Group completed messages by their explicit turn_id and retain only
+        # groups containing one user and one assistant message. This keeps
+        # failed, streaming, and unmatched user rows out of summaries.
         #
         # The running sum calculates the cumulative token count across
-        # complete exchanges in chronological order.
+        # complete turns in chronological order.
         #
         # A NULL exchange token count is ignored by SUM, but detected
         # separately so it cannot silently produce an incorrect boundary.
@@ -1048,17 +1084,38 @@ def get_messages_for_summarization(
         # is retrieved. The remaining message history is not returned.
         cur.execute(
             """
-            WITH ordered_messages AS (
+            WITH completed_turns AS (
                 SELECT
-                    m.id,
-                    m.role,
-                    m.status,
-                    m.token_count,
+                    m.conversation_id,
+                    m.turn_id,
+                    MAX(m.id) FILTER (
+                        WHERE m.role = 'user'
+                    ) AS user_message_id,
+                    MAX(m.id) FILTER (
+                        WHERE m.role = 'assistant'
+                    ) AS assistant_message_id,
 
-                    LEAD(m.id) OVER (ORDER BY m.id) AS next_id,
-                    LEAD(m.role) OVER (ORDER BY m.id) AS next_role,
-                    LEAD(m.status) OVER (ORDER BY m.id) AS next_status,
-                    LEAD(m.token_count) OVER (ORDER BY m.id) AS next_token_count
+                    CASE
+                        WHEN COUNT(*) FILTER (
+                            WHERE m.token_count IS NULL
+                        ) > 0
+                        THEN NULL
+                        ELSE SUM(m.token_count::BIGINT)
+                    END AS exchange_token_count,
+
+                    CASE
+                        WHEN COUNT(*) FILTER (
+                            WHERE m.role = 'user'
+                              AND m.token_count IS NULL
+                        ) > 0
+                        THEN MAX(m.id) FILTER (WHERE m.role = 'user')
+
+                        WHEN COUNT(*) FILTER (
+                            WHERE m.role = 'assistant'
+                              AND m.token_count IS NULL
+                        ) > 0
+                        THEN MAX(m.id) FILTER (WHERE m.role = 'assistant')
+                    END AS missing_message_id
 
                 FROM messages AS m
                 JOIN conversations AS c
@@ -1067,33 +1124,25 @@ def get_messages_for_summarization(
                 WHERE m.conversation_id = %s
                   AND m.id > %s
                   AND c.deleted_at IS NULL
+                  AND m.status = 'completed'
+
+                GROUP BY m.conversation_id, m.turn_id
+
+                HAVING COUNT(*) FILTER (WHERE m.role = 'user') = 1
+                   AND COUNT(*) FILTER (WHERE m.role = 'assistant') = 1
             ),
 
             exchanges AS (
                 SELECT
-                    ROW_NUMBER() OVER (ORDER BY id) AS exchange_no,
-                    id AS user_message_id,
-                    next_id AS assistant_message_id,
+                    ROW_NUMBER() OVER (
+                        ORDER BY user_message_id
+                    ) AS exchange_no,
+                    user_message_id,
+                    assistant_message_id,
+                    exchange_token_count,
+                    missing_message_id
 
-                    CASE
-                        WHEN token_count IS NULL
-                          OR next_token_count IS NULL
-                        THEN NULL
-                        ELSE token_count::BIGINT
-                           + next_token_count::BIGINT
-                    END AS exchange_token_count,
-
-                    CASE
-                        WHEN token_count IS NULL THEN id
-                        WHEN next_token_count IS NULL THEN next_id
-                    END AS missing_message_id
-
-                FROM ordered_messages
-
-                WHERE role = 'user'
-                  AND status = 'completed'
-                  AND next_role = 'assistant'
-                  AND next_status = 'completed'
+                FROM completed_turns
             ),
 
             running_exchanges AS (
