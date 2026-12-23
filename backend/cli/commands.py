@@ -1,131 +1,118 @@
 """
-backend/cli/commands.py — CLI command handlers.
+backend/cli/commands.py — CLI Command Controllers and Data Providers.
 
-This module contains the logic for system commands used by the Threadline CLI.
-Each function corresponds to a command (e.g., /list, /new) and abstracts
-interaction logic from the main loop.
+This module acts as the centralized controller layer for the ThreadLine CLI.
+It bridges the gap between the TUI (app.py) and the database persistence layer
+(repositories).
 
 RESPONSIBILITIES
-    - handle_list_conversations()
-        List existing conversations and provide an interactive selection menu.
-    - handle_new_conversation()
-        Prompt for a title and create a new conversation in the database.
+    - cmd_list_conversations(): Fetch recent active conversations from the DB.
+    - cmd_create_conversation(): Atomically create new chat threads.
+    - cmd_select_conversation(): Validate and retrieve specific thread metadata.
+    - cmd_fetch_history(): Fetch message history for a chosen thread.
 
-TRANSACTION OWNERSHIP
-    - These handlers acquire their own connection from the pool.
-    - They do not own long-lived transactions, but individual repository calls
-      may be wrapped in transactions if they perform multiple steps.
-
-IMPORTANT
-    - Follow the project's documentation standards: IN, OUT, IMPORTANT, FLOW.
-    - Keep UI interaction (questionary) separated from data fetching (repository).
-    - All command handlers are defined as `async def` and use `await` with 
-      asynchronous UI methods (`ask_async`). This ensures they cooperate 
-      with the main Event Loop without blocking or triggering runtime crashes.
+ARCHITECTURAL BOUNDARY
+    - UI-Agnostic: This file contains NO Textual, Rich, or UI code. It is 
+      strictly a data provider.
+    - Transaction Ownership: Acquires database connections from the pool 
+      and manages transaction boundaries for all write operations.
 """
 
-import questionary
+from typing import Any
 from psycopg_pool import ConnectionPool
-from backend.db.repositories.conversation_repository import list_conversations, create_conversation
+from backend.db.repositories.conversation_repository import (
+    list_conversations,
+    create_conversation,
+    get_conversation,
+)
+from backend.db.repositories.message_repository import get_conversation_messages
 
 
-# WHY ASYNC: This handler is defined as 'async' and uses 'await' to cooperate 
-# with the main Event Loop. If this were synchronous, waiting for the user 
-# to select from the menu would "freeze the world"—blocking the entire application 
-# thread and preventing any concurrent background tasks (like streaming AI responses) from running.
-async def handle_list_conversations(pool: ConnectionPool) -> str | None:
+def cmd_list_conversations(pool: ConnectionPool) -> tuple[str, list[dict]]:
     """
-    List conversations and provide an interactive selection menu.
+    Retrieve the 10 most recent active conversations.
 
     IN
-        pool
-            ConnectionPool, initialized database connection pool.
+        pool: Initialized database connection pool.
 
     OUT
-        str | None
-            The ID of the selected conversation as a string, or None if 
-            the user cancelled the selection.
-
-    IMPORTANT
-        - Fetches only the 10 most recent conversations to keep the UI fast.
-        - The interactive menu is built using 'questionary'.
-        - Parses the conversation ID from the formatted choice string.
-        - Defined as `async def` so it can yield control back to the Event Loop 
-          while waiting for user input, preventing thread blocking.
+        tuple[str, list[dict]]:
+            - A summary status message for the UI.
+            - A list of dictionary records containing conversation metadata.
     
-    FLOW
-        1. Fetch active conversations from the database.
-        2. Format each conversation as 'Title (ID: <id>)'.
-        3. Display the interactive selection menu using 'ask_async()'.
-        4. Return the ID of the selected conversation.
+    STEPS
+        1. Acquire a short-lived connection from the pool.
+        2. Call list_conversations repository method with limit=10.
+        3. If no conversations exist, return a descriptive error message.
     """
     with pool.connection() as conn:
         conversations = list_conversations(conn, limit=10)
     
     if not conversations:
-        print("No conversations found.")
-        return None
-
-    # Create choices for questionary
-    choices = [
-        f"{c['title']} (ID: {c['id']})" for c in conversations
-    ]
+        return "No conversations found. Use /new to start one.", []
     
-    # WHY ASYNC/AWAIT HERE:
-    # 'await' pauses this function while waiting for arrow keys/Enter.
-    # It yields control back to the Event Loop so the application remains 
-    # responsive and healthy instead of locking up.
-    choice = await questionary.select(
-        "Select a conversation:",
-        choices=choices
-    ).ask_async()
+    return "Recent Conversations retrieved successfully.", conversations
 
-    if choice:
-        # Extract ID from the choice string, e.g., "Title (ID: 123)"
-        conversation_id = choice.split("(ID: ")[-1].replace(")", "")
-        print(f"Selected conversation ID: {conversation_id}")
-        return conversation_id
-    
-    return None
 
-# WHY ASYNC: This handler is defined as 'async' and uses 'await' to cooperate 
-# with the main Event Loop. If this were synchronous, waiting for user input 
-# would "freeze the world"—blocking the entire application thread and preventing 
-# any concurrent background tasks (like streaming AI responses) from running.
-async def handle_new_conversation(pool: ConnectionPool) -> str | None:
+def cmd_create_conversation(pool: ConnectionPool, title: str = "New Conversation") -> tuple[str, dict]:
     """
-    Create a new conversation and return its ID.
+    Persist a new conversation thread to the database.
 
     IN
-        pool
-            ConnectionPool, initialized database connection pool.
+        pool: Initialized database connection pool.
+        title: The desired title for the conversation.
 
     OUT
-        str | None
-            The ID of the newly created conversation as a string, or None if cancelled.
+        tuple[str, dict]:
+            - A success message including the new ID.
+            - The newly created conversation dictionary.
 
-    IMPORTANT
-        - Prompts the user for a conversation title.
-        - Uses create_conversation to persist in the database.
-        - Uses `ask_async()` with `await` to stay non-blocking inside the Event Loop.
-    
-    FLOW
-        1. Ask user for a title (or default) using asynchronous text prompt.
-        2. Persist the new conversation to the DB.
-        3. Return the new ID.
+    TRANSACTION BOUNDARY
+        - Wrapped in conn.transaction() to ensure the insert operation 
+          is atomic and persistent.
     """
-    # The function execution STOPS here until the user types the title and hits Enter.
-    # Because of 'await ask_async()', the Event Loop uses this idle time to 
-    # keep the application responsive and healthy.
-    title = await questionary.text("Enter conversation title:", default="New Conversation").ask_async()
-    
-    if title:
-        with pool.connection() as conn:
-            with conn.transaction():
-                conversation = create_conversation(conn, title=title)
+    with pool.connection() as conn:
+        with conn.transaction():
+            conv = create_conversation(conn, title=title)
+            
+    return f"Created & Joined chat '{conv['title']}' (ID: {conv['id']})", conv
+
+
+def cmd_select_conversation(pool: ConnectionPool, conversation_id: int) -> tuple[str, dict | None]:
+    """
+    Verify the existence of a conversation by ID for UI selection.
+
+    IN
+        pool: Initialized database connection pool.
+        conversation_id: The ID of the conversation to switch to.
+
+    OUT
+        tuple[str, dict | None]:
+            - A status message confirming success or failure.
+            - The conversation metadata dictionary if found, otherwise None.
+    """
+    with pool.connection() as conn:
+        conv = get_conversation(conn, conversation_id)
         
-        conversation_id = str(conversation["id"])
-        print(f"Created conversation '{title}' with ID: {conversation_id}")
-        return conversation_id
-    
-    return None
+    if not conv:
+        return f"Conversation ID {conversation_id} not found or inactive.", None
+        
+    return f"Successfully switched to chat '{conv['title']}' (ID: {conv['id']})", conv
+
+
+def cmd_fetch_history(pool: ConnectionPool, conversation_id: int, limit: int = 20) -> list[dict]:
+    """
+    Load message history for a given conversation.
+
+    IN
+        pool: Initialized database connection pool.
+        conversation_id: The ID of the conversation to load.
+        limit: Number of messages to retrieve (defaults to 20).
+
+    OUT
+        list[dict]: A list of message records (role, content, etc.) in 
+                    chronological order.
+    """
+    with pool.connection() as conn:
+        # Retrieve the most recent N messages
+        return get_conversation_messages(conn, conversation_id, limit=limit)
