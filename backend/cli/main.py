@@ -43,6 +43,7 @@ import sys
 from backend.core.config import settings
 from backend.db.database import create_pool, open_pool, close_pool
 from backend.llm.gemini_langchain_client import GeminiLangChainClient
+from backend.cli.commands import handle_list_conversations
 
 # Setup basic logging to stderr so it doesn't interfere with the chat interface
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -79,7 +80,7 @@ async def interactive_loop(pool, llm):
                 break
             
             elif cmd == "/list":
-                print("Listing conversations (Not yet implemented)...")
+                handle_list_conversations(pool)
             
             elif cmd == "/new":
                 print("Creating conversation (Not yet implemented)...")
