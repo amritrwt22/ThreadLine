@@ -218,6 +218,8 @@ async def summarize_conversation(
         - Converts repository message records into LangChain messages.
         - Does not hold a database connection during LLM generation.
         - Defers summarization when message token counts are unknown.
+        - Owns T4: the transaction that persists the generated summary,
+          successful LLM-call record, and updated unsummarized token counter.
         - Persists the generated summary and related records atomically.
         - Allows persistence errors to propagate to chat_service.
     """
@@ -406,10 +408,12 @@ async def summarize_conversation(
 
     try:
         with pool.connection() as conn:
+            # T4 atomically saves the summary, records the successful
+            # summarization call, and decrements the unsummarized counter.
             with conn.transaction():
 
-                # Saved summary record containing conversation_id,
-                # summary, through_message_id, token_count, and updated_at.
+                # persist_summary performs T4's database writes on this
+                # connection; this service owns the transaction boundary.
                 summary_record = persist_summary(
                     conn=conn,
                     conversation_id=conversation_id,
