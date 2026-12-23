@@ -40,10 +40,10 @@ import asyncio
 import logging
 import sys
 
-from backend.core.config import settings
+from backend.core.config import get_settings
 from backend.db.database import create_pool, open_pool, close_pool
 from backend.llm.gemini_langchain_client import GeminiLangChainClient
-from backend.cli.commands import handle_list_conversations
+from backend.cli.commands import handle_list_conversations, handle_new_conversation
 
 # Setup basic logging to stderr so it doesn't interfere with the chat interface
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -83,7 +83,7 @@ async def interactive_loop(pool, llm):
                 handle_list_conversations(pool)
             
             elif cmd == "/new":
-                print("Creating conversation (Not yet implemented)...")
+                handle_new_conversation(pool)
             
             elif cmd.startswith("/"):
                 print(f"Unknown command: {cmd}")
@@ -99,23 +99,32 @@ async def interactive_loop(pool, llm):
 async def main():
     """
     Bootstrap the CLI application.
+    
+    This function acts as the bridge between the Event Loop and our app logic.
+    Everything here runs within the infrastructure provided by asyncio.
     """
     # Initialize resources.
+    settings = get_settings()
     pool = create_pool(settings)
     open_pool(pool)
     
     gemini_client = GeminiLangChainClient(settings)
 
     try:
+        # We start our user-flow loop here.
         await interactive_loop(pool, gemini_client)
     finally:
-        # Cleanup
+        # The 'finally' block ensures cleanup runs even if the app crashes.
         await gemini_client.aclose()
         close_pool(pool)
 
 
 if __name__ == "__main__":
     try:
+        # THIS IS THE STARTUP COMMAND: 
+        # It creates the 'Event Loop' (The Manager) which manages the 
+        # execution of all 'async' functions defined above.
         asyncio.run(main())
     except KeyboardInterrupt:
+        # Graceful exit if the user presses Ctrl+C at the root level.
         sys.exit(0)
