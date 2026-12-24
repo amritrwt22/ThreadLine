@@ -55,6 +55,7 @@ RELATION TO OTHER FILES
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,8 @@ COMMANDS = [
     ("/home", "back to landing"),
     ("/new", "new conversation"),
     ("/list", "all conversations"),
+    ("/rename", "rename this conversation"),
+    ("/delete", "delete this conversation"),
     ("/quit", "exit"),
 ]
 
@@ -128,19 +131,25 @@ class ThreadLineApp(App):
 
     def __init__(
         self,
-        store: StubConversationStore | None = None,
+        store: Any = None,
         model_id: str = DEFAULT_MODEL_ID,
         cwd: Path | None = None,
+        boot_warnings: list[str] | None = None,
     ) -> None:
         """
         IN
-            store: stub data store; a seeded one is created when
-                   not supplied (tests inject their own).
+            store: RealConversationStore normally; stub store when
+                   boot could not reach the database (main.py
+                   decides) or in tests.
             model_id: model identifier shown in the header.
             cwd: directory shown in the header.
+            boot_warnings: amber warning lines shown on landing
+                   when running in stub mode (Claude-style boot).
         """
         super().__init__()
         self.store = store or StubConversationStore()
+        self.boot_warnings = boot_warnings or []
+        self._confirm_delete = False
         self.model_id = model_id
         self.cwd = cwd or Path.cwd()
         self.mode = "landing"
@@ -177,6 +186,10 @@ class ThreadLineApp(App):
 
             # Screen 1: landing — title box + recent + view all.
             with Vertical(id="body-landing", classes="body"):
+                for warning in self.boot_warnings:
+                    yield Static(
+                        f"⚠ {warning}", classes="boot-warning"
+                    )
                 yield Static("Welcome back", classes="heading")
                 yield Static(
                     "Start a new conversation", classes="subheading"
@@ -219,6 +232,8 @@ class ThreadLineApp(App):
             with Vertical(id="body-chat", classes="body hidden"):
                 yield VerticalScroll(id="transcript")
 
+            yield Static("", id="loading-line", classes="hidden")
+
             # Command autocomplete menu (chat, while typing "/").
             yield CommandMenu(id="command-menu", classes="hidden")
 
@@ -229,6 +244,22 @@ class ThreadLineApp(App):
                     id="user-input", placeholder="Message…"
                 )
             yield Static("", id="footer", classes="hidden")
+
+    async def _db(self, fn: Any, *args: Any) -> Any:
+        """
+        Run one sync service call in the single worker thread.
+
+        Locked threading design: 1 main UI thread + 1 worker at a
+        time (app handles one request at a time). Shows the
+        loading spinner line while waiting.
+        """
+        loading = self.query_one("#loading-line", Static)
+        loading.update("✻ Loading…")
+        loading.remove_class("hidden")
+        try:
+            return await asyncio.to_thread(fn, *args)
+        finally:
+            loading.add_class("hidden")
 
     async def on_mount(self) -> None:
         """Apply the Rich theme, load recents, focus the title box."""
@@ -337,8 +368,8 @@ class ThreadLineApp(App):
         With no conversations yet, the Recent section and the
         view-all link hide — only the title box remains.
         """
-        _message, conversations = commands.cmd_list_conversations(
-            self.store
+        _message, conversations = await self._db(
+            commands.cmd_list_conversations, self.store
         )
         recent = conversations[:RECENT_LIMIT]
         self._recent_ids = [c["id"] for c in recent]
@@ -538,6 +569,48 @@ class ThreadLineApp(App):
             return
         self.clear_status()
         command = text.lower()
+        if self._confirm_delete:
+            self._confirm_delete = False
+            if command in ("y", "yes"):
+                _msg, deleted = await self._db(
+                    commands.cmd_delete_conversation, self.store,
+                    self.current_conversation_id,
+                )
+                if deleted:
+                    self.current_conversation_id = None
+                    await self._refresh_recent()
+                    self.show_mode("landing")
+                    return
+            self.set_status("Delete cancelled.")
+            return
+        if command.startswith("/rename"):
+            title = text[len("/rename"):].strip()
+            if not title:
+                self.set_status("Usage: /rename <new title>")
+                return
+            message, conversation = await self._db(
+                commands.cmd_rename_conversation, self.store,
+                self.current_conversation_id, title,
+            )
+            if conversation is not None:
+                self.current_conversation_title = title
+                self.show_mode("chat")
+                transcript = self.query_one(
+                    "#transcript", VerticalScroll
+                )
+                await transcript.mount(
+                    SubLine(f"Renamed to '{title}'")
+                )
+            else:
+                self.set_status(message)
+            return
+        if command == "/delete":
+            self._confirm_delete = True
+            self.set_status(
+                f":: Delete '{self.current_conversation_title}'? "
+                "(y/n)"
+            )
+            return
         if command == "/quit":
             self.exit()
         elif command == "/home":
@@ -550,7 +623,7 @@ class ThreadLineApp(App):
         elif command.startswith("/"):
             self.set_status(
                 f"Unknown command: {text}  ·  "
-                "use /home, /new, /list or /quit"
+                "use /home, /new, /list, /rename, /delete or /quit"
             )
         else:
             await self.send_message(text)
@@ -566,8 +639,8 @@ class ThreadLineApp(App):
         Rows rebuild on every open so new conversations and
         updated relative times always show.
         """
-        message, conversations = commands.cmd_list_conversations(
-            self.store
+        message, conversations = await self._db(
+            commands.cmd_list_conversations, self.store
         )
         list_view = self.query_one("#conversation-list", ListView)
         await list_view.clear()
@@ -619,16 +692,18 @@ class ThreadLineApp(App):
         IN
             conversation_id: id from a recent row or list row.
         """
-        message, conversation = commands.cmd_select_conversation(
-            self.store, conversation_id
+        message, conversation = await self._db(
+            commands.cmd_select_conversation, self.store,
+            conversation_id,
         )
         if conversation is None:
             self.set_status(message)
             return
         self.current_conversation_id = conversation["id"]
         self.current_conversation_title = conversation["title"]
-        history = commands.cmd_fetch_history(
-            self.store, conversation["id"]
+        history = await self._db(
+            commands.cmd_fetch_history, self.store,
+            conversation["id"],
         )
         await self._render_history(history)
         self.show_mode("chat")
@@ -640,8 +715,8 @@ class ThreadLineApp(App):
         IN
             title: non-empty title (empty is rejected earlier).
         """
-        _message, conversation = commands.cmd_create_conversation(
-            self.store, title
+        _message, conversation = await self._db(
+            commands.cmd_create_conversation, self.store, title
         )
         self.current_conversation_id = conversation["id"]
         self.current_conversation_title = conversation["title"]
