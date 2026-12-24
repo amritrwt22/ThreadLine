@@ -7,24 +7,28 @@ PURPOSE
     live here, so app.py and widgets.py contain layout and behaviour
     only — never hard-coded colours.
 
-THE LOOK (from the approved mockup)
-    - Near-black background inside a thin, rounded grey frame.
-    - Neon pink for the ThreadLine name, prompts, labels and the
-      selected conversation row (dark-pink band behind it).
-    - Cyan only for the cat logo's eyes.
-    - Muted grey for secondary text: path, model, timestamps, hints.
-    - A dashed rule above and below the input line, with a muted
-      italic hint line under it that changes per screen.
+THE LOOK (final sleek design, agreed 2026-12-24)
+    - Neutral dark grey frame, white headings, muted grey secondary
+      text. Deliberately low-colour: orange appears only in tiny
+      spots (logo stripes, selected-row marker, "You" label, links).
+    - Hollow-mask logo top-left in a persistent header that never
+      changes across screens.
+    - Landing page has NO bottom input: a title box creates the
+      conversation (no chat without a conversation), recent
+      conversations are clickable, "View all" opens the full list.
+    - Chat page follows Claude Code's colour rules: user message
+      on a full-width grey band, AI reply plain white, pink italic
+      "::" status/error, amber warnings, green success. Other
+      pages keep the sleek design unchanged.
 
 RESPONSIBILITIES
-    - Palette constants (PINK, CYAN, MUTED, ...).
-    - CLI_THEME: Rich semantic styles ("accent", "dim", "err", ...)
-      used when writing styled text into the RichLog transcript.
+    - Palette constants (ORANGE, USER_BAND, STATUS_PINK, ...).
+    - CLI_THEME: Rich semantic styles used for styled text.
     - APP_CSS: the Textual stylesheet applied by ThreadLineApp.
 
 RELATION TO OTHER FILES
-    - backend/cli/widgets.py imports palette constants for the header
-      logo and conversation rows.
+    - backend/cli/widgets.py imports palette constants for the mask
+      logo and message blocks.
     - backend/cli/app.py applies APP_CSS and CLI_THEME.
     - Nothing in this file imports from the rest of the project, so
       it can never create an import cycle.
@@ -40,54 +44,59 @@ from rich.theme import Theme
 # -----------------------------------------------------------------------------
 # PALETTE
 # -----------------------------------------------------------------------------
-# Neutral dark grey background instead of near-black. Pink carries
-# every interactive accent, grey is kept for text the eye should skip
-# over (path, model name, timestamps, footer hints).
+# Sleek, low-colour. White/grey carries the UI; orange is a tiny
+# accent. The three chat bands differ so heading, user and AI are
+# distinguishable at a glance.
 
 BACKGROUND = "#1e1e1e"    # Outside the frame.
-SURFACE = "#252525"       # Inside the frame, slightly lighter.
-FRAME_BORDER = "#3f3f3f"  # Thin rounded border around everything.
-HAIRLINE = "#333333"      # Faint rule under the header.
-DASHED_RULE = "#555555"   # Dashed rules around the input line.
+SURFACE = "#252527"       # Inside the frame, slightly lighter.
+FRAME_BORDER = "#3e3e3e"  # Thin rounded border around everything.
+HAIRLINE = "#343434"      # Faint rules under header / heading.
+INPUT_BORDER = "#555555"  # Title-box and input hairlines.
+INPUT_SURFACE = "#2a2a2c" # Title-box fill, barely above surface.
 
-PINK = "#ff5c8a"          # Brand / interactive accent.
-PINK_BAND = "#331423"     # Dark-pink background of the selected row.
-PINK_DARK = "#6e1f3f"     # Inner-ear fill of the pixel cat.
-CYAN = "#4de3ff"          # Cat logo eyes only.
-FOREGROUND = "#ececf1"    # Primary text.
-MUTED = "#a3a3a3"         # Secondary text.
-FAINT = "#737373"         # Separators ("|") in the header.
+ORANGE = "#ff7a1a"        # Tiny accent only (see module docstring).
+FOREGROUND = "#ececf1"    # Primary text and headings (white).
+MUTED = "#969696"         # Secondary text.
+FAINT = "#737373"         # Timestamps, hints, placeholders.
+
+USER_BAND = "#343437"     # User message band (Claude-style grey).
+SELECTED_BAND = "#343437" # Highlighted row (list + landing recent).
+# Claude Code colour roles: pink = status/error, amber = warning,
+# green = success. Never decoration.
+STATUS_PINK = "#ff7896"
+WARN_AMBER = "#f0c83c"
+OK_GREEN = "#78dc96"
 
 # -----------------------------------------------------------------------------
-# RICH THEME (semantic styles for transcript text)
+# RICH THEME (semantic styles for styled text)
 # -----------------------------------------------------------------------------
-# app.py writes Rich Text objects using these style names into the
-# RichLog, so transcript colours stay in sync with the CSS below.
 
 CLI_THEME = Theme(
     {
-        "accent": Style(color=PINK, bold=True),
+        "accent": Style(color=ORANGE, bold=True),
         "dim": Style(color=MUTED),
-        "err": Style(color=PINK, bold=True),
-        "ok": Style(color=PINK, bold=True),
-        "warn": Style(color=PINK, bold=True),
+        "err": Style(color=STATUS_PINK, italic=True),
+        "ok": Style(color=OK_GREEN),
+        "warn": Style(color=WARN_AMBER),
     }
 )
 
 # -----------------------------------------------------------------------------
 # TEXTUAL CSS
 # -----------------------------------------------------------------------------
-# One stylesheet for the whole app. Selector names match the widget
-# ids/classes created in app.py and widgets.py:
-#
-#   #frame             outer bordered container
-#   #header            logo + name + path + model row
-#   .body              one screen's content area (welcome/list/new/chat)
-#   .hidden            display:none toggle used to swap screens
-#   #conversation-list selector list; ConversationItem rows (.row-*)
-#   #chat-log          RichLog transcript
-#   #input-row         dashed input area (#prompt + #user-input)
-#   #footer            per-screen hint line / status messages
+# Selector names match widget ids/classes in app.py and widgets.py:
+#   #frame          outer bordered container
+#   #header         mask logo + name + model (never changes)
+#   .body           one screen's content (landing/list/new/chat)
+#   .hidden         display:none toggle used to swap screens
+#   .title-input    conversation-title box (landing + /new)
+#   .recent-row     clickable recent conversation on landing
+#   #view-all       "View all conversations" link
+#   #conversation-list / ConversationItem (.row-*)  /list selector
+#   #transcript     scrolling messages (user band / AI plain)
+#   #input-row      bottom input (chat screen only)
+#   #footer         per-screen hint / status line
 
 APP_CSS = f"""
 Screen {{
@@ -102,22 +111,20 @@ Screen {{
     height: 1fr;
 }}
 
-/* Header ------------------------------------------------------------ */
+/* Header (persistent, never changes) ------------------------------- */
 #header {{
-    height: 3;
-    align-vertical: middle;
+    height: 9;
     border-bottom: solid {HAIRLINE};
 }}
-#logo {{ width: 9; height: 2; }}
-#app-name {{ width: auto; color: {PINK}; text-style: bold; }}
-.header-sep {{ width: auto; color: {FAINT}; }}
-#header-path {{ width: 1fr; color: {MUTED}; }}
-#header-model {{ width: auto; color: {MUTED}; }}
+#mask-logo {{ width: 26; height: 8; }}
+#brand {{ width: 1fr; padding: 1 0 0 2; }}
+#app-name {{ color: {FOREGROUND}; text-style: bold; }}
+#header-meta {{ color: {FAINT}; }}
 
 /* Screen bodies ------------------------------------------------------ */
 .body {{
     height: 1fr;
-    padding: 1 0;
+    padding: 1 4;
     scrollbar-size: 0 0;
 }}
 .hidden {{ display: none; }}
@@ -127,6 +134,43 @@ Screen {{
     margin-bottom: 1;
 }}
 .subheading {{ color: {MUTED}; }}
+.section-label {{
+    color: {MUTED};
+    text-style: bold;
+    margin-top: 2;
+}}
+
+/* Title box (landing + /new) ----------------------------------------- */
+.title-input {{
+    background: {INPUT_SURFACE};
+    border: round {INPUT_BORDER};
+    color: {FOREGROUND};
+    margin: 1 0;
+    height: 3;
+}}
+.title-input:focus {{ border: round {ORANGE}; }}
+.enter-hint {{ color: {FAINT}; }}
+.enter-hint .key {{ color: {ORANGE}; }}
+
+/* Landing recent rows + view-all link -------------------------------- */
+.recent-row {{
+    height: 2;
+    padding: 0 1;
+    border-bottom: solid {HAIRLINE};
+}}
+.recent-row:hover {{ background: {SELECTED_BAND}; }}
+.recent-row.selected {{ background: {SELECTED_BAND}; }}
+.recent-marker {{ width: 3; color: {FOREGROUND}; text-style: bold; }}
+.recent-title {{ width: 1fr; color: {FOREGROUND}; }}
+.recent-row.selected .recent-title {{ text-style: bold; }}
+.recent-time {{ width: auto; color: {FAINT}; }}
+#view-all {{
+    color: {ORANGE};
+    margin-top: 0;
+    height: 2;
+}}
+#view-all:hover {{ text-style: bold; }}
+#view-all.selected {{ background: {SELECTED_BAND}; text-style: bold; }}
 
 /* Conversation selector (/list) -------------------------------------- */
 #conversation-list {{
@@ -138,35 +182,49 @@ Screen {{
 #conversation-list > ConversationItem {{
     background: transparent;
     padding: 0 1;
-    height: 1;
+    height: 2;
     layout: horizontal;
 }}
 #conversation-list > ConversationItem.--highlight {{
-    background: {PINK_BAND};
+    background: {SELECTED_BAND};
 }}
-.row-marker {{ width: 2; color: {PINK}; text-style: bold; }}
+.row-marker {{ width: 2; color: {ORANGE}; text-style: bold; }}
 .row-title {{ width: 1fr; color: {FOREGROUND}; }}
-.row-time {{ width: auto; color: {MUTED}; }}
-ConversationItem.--highlight .row-title {{ color: {PINK}; }}
-ConversationItem.--highlight .row-time {{ color: {PINK}; }}
+ConversationItem.--highlight .row-title {{ text-style: bold; }}
+.row-time {{ width: auto; color: {FAINT}; }}
 
-/* Chat transcript ------------------------------------------------------ */
-#chat-log {{
-    background: transparent;
-    border: none;
+/* Chat: Claude-style (user band, AI plain, status colours) ------ */
+#body-chat {{ padding: 1 0; margin: 0 -2; }}
+#transcript {{
     height: 1fr;
-    padding: 0;
     scrollbar-size: 0 0;
+    padding: 0;
 }}
+.msg-user {{
+    background: {USER_BAND};
+    padding: 0 2;
+    margin-bottom: 1;
+    height: auto;
+}}
+.msg-ai {{
+    padding: 0 2;
+    margin-bottom: 1;
+    height: auto;
+}}
+.msg-body {{ color: {FOREGROUND}; }}
+.status-line {{ padding: 0 2; margin-bottom: 1; }}
+.status-pink {{ color: {STATUS_PINK}; text-style: italic; }}
+.status-warn {{ color: {WARN_AMBER}; }}
+.status-ok {{ color: {OK_GREEN}; }}
 
-/* Input row + footer --------------------------------------------------- */
+/* Bottom input + footer (chat screen; hints elsewhere) --------------- */
 #input-row {{
     height: 3;
     align-vertical: middle;
-    border-top: dashed {DASHED_RULE};
-    border-bottom: dashed {DASHED_RULE};
+    border-top: solid {INPUT_BORDER};
+    border-bottom: solid {INPUT_BORDER};
 }}
-#prompt {{ width: 2; color: {PINK}; text-style: bold; }}
+#prompt {{ width: 3; color: {ORANGE}; text-style: bold; }}
 #user-input {{
     width: 1fr;
     background: transparent;
@@ -175,11 +233,11 @@ ConversationItem.--highlight .row-time {{ color: {PINK}; }}
     color: {FOREGROUND};
 }}
 #user-input:focus {{ border: none; }}
-#user-input.command-mode {{ color: {PINK}; }}
+#user-input.command-mode {{ color: {ORANGE}; }}
 #footer {{
     height: 1;
-    color: {MUTED};
+    color: {FAINT};
     text-style: italic;
 }}
-#footer.status {{ color: {PINK}; }}
+#footer.status {{ color: {STATUS_PINK}; }}
 """
