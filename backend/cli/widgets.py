@@ -40,6 +40,7 @@ IMPORTANT
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
-from textual.widgets import Input, ListItem, Static
+from textual.widgets import Input, ListItem, Markdown, Static
 
 from backend.cli.styles import ORANGE
 
@@ -493,33 +494,36 @@ class MessageBlock(Vertical):
     """
     One chat message, Claude style.
 
-    User: full-width grey band, "> " prefix, no label.
-    AI: plain white text, no band, no label.
+    User: full-width grey band, "> " prefix, bold, no label.
+    AI: markdown rendered (headings, lists, code), no band.
     """
 
     def __init__(self, role: str, content: str) -> None:
         """
         IN
             role: "user" or "assistant".
-            content: message text, rendered literally via Text()
-                     so markup in user/model text can never break
-                     or restyle the transcript.
+            content: user text renders literally via Text() so
+                     markup can never break the transcript;
+                     assistant text is markdown (Gemini replies
+                     in markdown) rendered by Textual's Markdown.
         """
-        is_user = role == "user"
+        self._is_user = role == "user"
         super().__init__(
-            classes="msg-user" if is_user else "msg-ai"
+            classes="msg-user" if self._is_user else "msg-ai"
         )
-        if is_user:
-            # Orange ">" arrow, one space, then white text.
+        self._raw = content
+        if self._is_user:
+            # Orange ">" arrow, one space, then bold white text.
             self._content = Text()
             self._content.append("> ", style=f"bold {ORANGE}")
             self._content.append(content)
-        else:
-            self._content = Text(content)
 
     def compose(self) -> ComposeResult:
-        """The message body only — bands/prefix carry the role."""
-        yield Static(self._content, classes="msg-body")
+        """User: literal text. Assistant: rendered markdown."""
+        if self._is_user:
+            yield Static(self._content, classes="msg-body")
+        else:
+            yield Markdown(self._raw, classes="msg-markdown")
 
 
 class StatusLine(Static):
@@ -546,6 +550,94 @@ class StatusLine(Static):
         )
 
 
+class SubLine(Static):
+    """
+    Grey "⎿" detail line under a message (Claude style).
+
+    For system results: summarized, saved, loaded history,
+    generation stopped — details tucked under, transcript clean.
+    """
+
+    def __init__(self, message: str) -> None:
+        """
+        IN
+            message: detail text after the "⎿" marker.
+        """
+        super().__init__(
+            Text(f"  ⎿  {message}"), classes="sub-line"
+        )
+
+
+class ThinkingSpinner(Static):
+    """
+    Animated "✻ Thinking… (Ns)" line while a reply generates.
+
+    No stop/interrupt (locked decision): input stays locked and
+    the reply always completes; this only shows progress.
+    """
+
+    _FRAMES = ["✻", "✽", "✳", "✢"]
+
+    def __init__(self) -> None:
+        """Start the clock; animation starts on mount."""
+        super().__init__("", classes="thinking-spinner")
+        self._started = time.monotonic()
+        self._frame = 0
+
+    def on_mount(self) -> None:
+        """Tick 8x/second: rotate symbol, update elapsed."""
+        self._tick()
+        self.set_interval(0.12, self._tick)
+
+    def _tick(self) -> None:
+        """Redraw one animation frame with elapsed seconds."""
+        self._frame = (self._frame + 1) % len(self._FRAMES)
+        elapsed = int(time.monotonic() - self._started)
+        self.update(
+            Text(
+                f"{self._FRAMES[self._frame]} Thinking… "
+                f"({elapsed}s)"
+            )
+        )
+
+
+class CommandMenu(Vertical):
+    """
+    Slash-command autocomplete menu above the chat input.
+
+    app.py owns filtering/selection state and calls show() with
+    the matching (command, description) pairs; this widget only
+    renders rows, highlighting the selected one.
+    """
+
+    def show(
+        self, items: list[tuple[str, str]], selected: int
+    ) -> None:
+        """
+        Render matching commands.
+
+        IN
+            items: (command, description) pairs to display.
+            selected: index of the highlighted row.
+        """
+        self.remove_children()
+        for i, (command, description) in enumerate(items):
+            row = Text()
+            row.append(f"  {command:<8}", style="bold #64b4ff")
+            row.append(description, style="#969696")
+            self.mount(
+                Static(
+                    row,
+                    classes=(
+                        "menu-row selected"
+                        if i == selected
+                        else "menu-row"
+                    ),
+                )
+            )
+        self.set_class(not items, "hidden")
+
+
 # -----------------------------------------------------------------------------
 # CHAT / COMMAND INPUT
 # -----------------------------------------------------------------------------
@@ -555,7 +647,7 @@ class ChatInput(Input):
     The bottom input line (chat screen only).
 
     Text starting with "/" is a command; while typing one, the
-    text turns orange ("command mode") as a visual cue. This
+    text turns blue ("command mode") as a visual cue. This
     widget only styles itself — app.py decides what a submitted
     command or message means.
     """
