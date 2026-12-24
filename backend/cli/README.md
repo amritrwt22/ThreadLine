@@ -2,10 +2,12 @@
 
 A full-screen terminal UI for ThreadLine, built with
 [Textual](https://textual.textualize.io/) + Rich. The look is the
-final sleek design: neutral-dark frame, white headings, muted grey
-text, orange only in tiny spots, and a hollow-mask logo (click it:
-stripes rest at level 2; click spreads them further, eyes shine
-orange, blink, back to level 2; it also blinks when idle).
+borderless Claude-style design: neutral-dark background, ~1-cell
+padding, white headings, muted grey text, orange only in tiny spots
+(user `>` arrow, logo stripes), blue for commands only, green
+success, pink `::` status/error, amber warnings, and a hollow-mask
+logo (click it: stripes rest at level 2; click spreads them
+further, eyes shine orange, blink, back to level 2; idle blink).
 
 ## Run it
 
@@ -16,26 +18,28 @@ pip install rich==13.9.4 textual==0.85.0
 python -m backend.cli
 ```
 
-No `.env`, database or API key is needed right now — see
-[Stub phase](#stub-phase-current-state) below.
+Conversations are real (PostgreSQL via Docker, `.env` with
+`DATABASE_URL`); sending still returns a stub reply. If the
+database is unreachable the app still opens in stub mode with
+amber warnings — nothing is saved then.
 
 ## The four screens
 
-One persistent frame and header (mask, name, model — never
-changes); only the body swaps.
+One persistent header (mask, name, model — never changes); only
+the body swaps. No border.
 
 | Screen | How you get there | What happens |
 |---|---|---|
 | **Landing** | Launch, `/home` | "Welcome back" + title box. `Enter` creates the conversation and starts its chat. **No bottom input, no chat without a conversation.** Fully keyboard-operable: `↓` from the title box selects recent rows / "View all", `↑`/`↓` move, `Enter` opens, `Esc` back to the title box (mouse click also works). Empty title is rejected. |
 | **Conversation list** | View-all, `/list` | Conversations, most recent first, relative times (`2h ago`). `↑`/`↓` to move, `Enter` to open, `Esc` to go back. |
 | **New conversation** | `/new` in chat | Title box; `Enter` creates and enters its chat, `Esc` cancels. |
-| **Active chat** | Create/pick | Claude style: title in the header meta line, user messages on a full-width grey band (`>`), AI replies plain white, pink italic `::` status, amber warnings, green `✓` success. Bottom input between hairlines; `/home` landing, `/new` new chat, `/list` switch, `/quit` exit. Input locks while a reply is generating. |
+| **Active chat** | Create/pick | Claude style: title in the header meta line, user messages on a full-width grey band (`>`), AI replies rendered as markdown, pink italic `::` status, amber warnings, green `✓` success, `⎿` sub-lines, animated thinking spinner (no stop). Bottom input between hairlines; typing `/` opens the command menu; `↑` recalls message history; `/home` landing, `/new` new chat, `/list` switch, `/rename <title>`, `/delete` (y/n confirm), `/quit` exit. Input locks while a reply is generating. |
 
 Notes:
 
 - Plain messages never create a conversation implicitly.
-- While typing a slash-command the input text turns orange
-  (command mode), like Claude Code.
+- While typing a slash-command the input text turns blue
+  (command mode) and the autocomplete menu opens.
 - Errors (unknown command, missing conversation, empty title)
   show as a hint instead of crashing or shifting the layout.
 - `Ctrl+C` hints at `/quit` rather than killing the TUI.
@@ -46,7 +50,7 @@ Notes:
  [ User in Terminal ]
         │  types a message or /command
         ▼
- backend/cli/main.py        entry point: create app, run it
+ backend/cli/main.py        boot: settings + pool, stub fallback
         │
         ▼
  backend/cli/app.py         screens, state, input routing
@@ -56,24 +60,24 @@ Notes:
         ├── styles.py       palette, Rich theme, Textual CSS
         │
         ▼  cmd_* calls only
- backend/cli/commands.py    data controllers + stub store
-        │
-        ▼  (future wiring)
- backend/services/…         conversation_service, chat_service
- backend/db/repositories/…  PostgreSQL via psycopg
- backend/llm/…              Gemini client
+ backend/cli/commands.py    data controllers + real/stub stores
+        │  (sync calls in ONE worker thread; UI thread draws)
+        ▼
+ backend/services/…         conversation_service (all 5 functions)
+ backend/db/repositories/…  message history, PostgreSQL via psycopg
+ backend/llm/…              Gemini client (next phase: chat)
 ```
 
 ### Module responsibilities
 
 | File | Role | Depends on |
 |---|---|---|
-| `main.py` | Thin launcher; logging to a temp file so it never corrupts the TUI | `app.py` |
+| `main.py` | Boot: settings + pool + stub fallback; logging to a temp file | `app.py`, `commands.py` |
 | `__main__.py` | Makes `python -m backend.cli` work | `main.py` |
 | `app.py` | Screen orchestration: layout, mode state, input dispatch, transcript rendering | `commands.py`, `widgets.py`, `styles.py` |
 | `widgets.py` | Reusable widgets + pure formatting helpers (relative time, model name, path) | `styles.py` |
 | `styles.py` | The look: palette constants, Rich `CLI_THEME`, Textual `APP_CSS`. Pure data, no logic | — |
-| `commands.py` | UI-agnostic data controllers (`cmd_list_conversations`, `cmd_create_conversation`, `cmd_select_conversation`, `cmd_fetch_history`, `cmd_send_message`) | — (stub phase) |
+| `commands.py` | UI-agnostic data controllers + `RealConversationStore` / `StubConversationStore` (same interface) | `conversation_service`, `message_repository` |
 
 Rules the code follows:
 
@@ -87,42 +91,90 @@ Rules the code follows:
   responsibilities and relations to other files; every function has
   an intent / IN / OUT / IMPORTANT docstring.
 
-## Stub phase (current state)
+## Current state
 
-The chat and summarization services are not finished yet, so the CLI
-is deliberately **not wired to them**:
+- **Conversations are real:** create / list / open / rename /
+  delete + history read go to PostgreSQL through
+  `conversation_service` (all 5 functions) and
+  `message_repository.get_conversation_messages`.
+- **Chat is still stub:** sending returns one fixed reply
+  (`STUB_REPLY`), nothing is saved. Next phase wires
+  `chat_service.start_chat_turn` + Gemini streaming.
+- **Boot failure is Claude-style:** app opens anyway, amber
+  warnings on landing, stub store, nothing saved.
+- **Threading:** 1 main UI thread + 1 worker thread at a time
+  for sync service calls (`asyncio.to_thread`). The app handles
+  one message request at a time (input locks while thinking),
+  so no parallel threads are needed. Backend stays sync; no
+  async rewrite.
 
-- `commands.py` works against `StubConversationStore`, an in-memory
-  store seeded with the mockup's sample conversations (timestamps
-  relative to launch, so `/list` shows `2h ago`, `1d ago`, …).
-- Sending a message appends your message plus **one fixed stub
-  reply** (`STUB_REPLY` in `commands.py`) — not an echo.
-- No database pool is opened and no Gemini client is created, so the
-  TUI starts anywhere. State resets on restart; that is expected.
+## Workflows
 
-The stub is shaped to make wiring a swap, not a rewrite:
+- **Launch:** `main.py` loads settings, opens pool, pings DB →
+  real store; any failure → stub store + warnings. Landing shows
+  recent 3 (ordered by `updated_at`, last activity).
+- **New chat:** title box → `create_conversation(title)` → chat.
+  No title, no chat; plain messages never create a conversation.
+  Empty conversations are kept.
+- **Open chat:** `get_conversation` + latest 10 messages displayed
+  (display limit only; Gemini context is separate).
+- **Rename/delete:** `/rename <title>`; `/delete` asks y/n.
+- **Send (stub):** spinner → fixed reply → `⎿ Stub reply · not saved`.
 
-- Conversation/message dicts use the **same keys** as the real
-  repository rows (`id`, `title`, `created_at`, `updated_at`,
-  `latest_turn_id`; `role`, `content`, `status`, `turn_id`, …).
-- Each `cmd_*` function maps to its future counterpart:
+---
 
-  | Stub controller | Future implementation |
-  |---|---|
-  | `cmd_list_conversations` | `conversation_service.list_conversations(pool)` |
-  | `cmd_create_conversation` | `conversation_service.create_conversation(pool, title)` |
-  | `cmd_select_conversation` | `conversation_service.get_conversation(pool, id)` |
-  | `cmd_fetch_history` | `message_repository.get_conversation_messages(conn, id)` |
-  | `cmd_send_message` | `chat_service.start_chat_turn(pool, id, expected_turn, text, llm, on_chunk)` — streamed rendering in app.py |
+## Slice 1 — Terminal UI (2026-12-24)
 
-- In the wiring phase, `main.py` will create `Settings`, the
-  PostgreSQL pool and the Gemini client, inject them into the
-  commands layer, and close them after `app.run()` returns.
+Decisions and changes, in order:
+
+- Four screens (landing / list / new / chat), TUI only, stub data,
+  one fixed stub reply, structure shaped for later wiring.
+- Landing redesign: direct title box (no bottom input), recent 3 +
+  view-all directly below, keyboard-only navigation
+  (↓/↑/Enter/Esc), `/home` back to landing.
+- Logo: white Bleach hollow mask, orange stripes resting at
+  level 2, click spreads stripes + eyes shine orange + blink,
+  idle blink; exact 24×16 picture grid.
+- Sleek low-colour design, then Claude-style chat page only:
+  title in header meta, bold user text on one-line full-width grey
+  band with orange `>`, softer AI text, pink `::` status, amber
+  warnings, green `✓` success.
+- Border removed on all pages, ~1-cell padding; blue for commands
+  only (footer + typed command); green stays success-only.
+- Claude minor details: markdown AI replies, `⎿` sub-line,
+  animated thinking spinner with elapsed seconds and **no stop**
+  (input locked till reply completes), slash-command autocomplete
+  menu, ↑ message history.
+- Process rule: discuss/agree scope before coding; code only on
+  explicit "code it"; change only what was told; small commits in
+  Amrit's name, he pushes himself.
+
+## Slice 2 — Real conversations (2026-12-24)
+
+Requirement interview decisions (Amrit approved each):
+
+1. **Boot failure:** Claude-style — opens anyway, amber warnings,
+   pink stub-mode reminder, usable; never exits, never hides it.
+2. **Empty conversations:** keep (title was intentional).
+3. **Ordering:** Recent/List by `updated_at` (last activity) desc.
+4. **History display:** latest 10 messages.
+5. **Rename/delete:** now — `/rename <title>`, `/delete` with
+   y/n confirmation prompt.
+6. **Loading:** spinner line while DB calls run.
+7. **Setup:** Postgres on Docker, schema applied, `.env` ready.
+8. **Sync + threads:** backend stays sync (no async rewrite);
+   1 main UI thread + 1 worker thread for service calls; one
+   request at a time, so no multiple threads needed.
+9. **Docs:** decisions appended here per slice with dates; top
+   architecture/design/workflows always updated to latest.
+
+Scope: `conversation_service` connected (all 5 functions) +
+history read. Messaging still stub, not saved.
 
 ## Dependency order (bottom-up)
 
 1. `styles.py` — no project imports.
 2. `widgets.py` — needs `styles.py`.
-3. `commands.py` — standalone in stub phase; services/repositories later.
+3. `commands.py` — conversation_service + message_repository (real store); stub store for fallback/tests.
 4. `app.py` — orchestrates widgets, styles and commands.
 5. `main.py` / `__main__.py` — launchers.
