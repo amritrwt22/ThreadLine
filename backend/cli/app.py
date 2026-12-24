@@ -3,47 +3,52 @@ backend/cli/app.py — ThreadLine TUI application (screen orchestration).
 
 PURPOSE
     This module is the "traffic controller" of the CLI. It composes
-    the four screens from the mockup inside one persistent frame,
-    tracks which screen is showing and which conversation is active,
-    and routes every keystroke to the right place. All data comes
-    from commands.py; all widgets come from widgets.py; all colours
-    come from styles.py.
+    the four screens inside one persistent frame, tracks which
+    screen is showing and which conversation is active, and routes
+    every keystroke/click to the right place. All data comes from
+    commands.py; all widgets come from widgets.py; all colours come
+    from styles.py.
 
-THE FOUR SCREENS (one frame, the body swaps)
-    1. welcome  "Welcome to ThreadLine" — type a message to start,
-                or /list, /new, /quit.
-    2. list     /list — conversations, most recent first, relative
-                times; Up/Down to move, Enter to open, Esc to go back.
-    3. new      /new — "New conversation title" entry; Enter creates
-                the conversation and enters its chat, Esc goes back.
-    4. chat     You / ThreadLine transcript in a RichLog; the input
-                placeholder shows the active conversation's title.
+THE FOUR SCREENS (final sleek design, agreed 2026-12-24)
+    1. landing  "Welcome back" + title box. Enter creates the
+                conversation and starts its chat — there is NO
+                bottom input here and NO chat without a
+                conversation. Recent 3 conversations are clickable;
+                "View all conversations" opens the full list.
+    2. list     All conversations, most recent first; Up/Down to
+                move, Enter to open, Esc to go back.
+    3. new      Title box (from /new inside chat); Enter creates,
+                Esc cancels back to the chat.
+    4. chat     Claude style: title in header meta, user message
+                on a grey band, AI reply plain, pink "::" status,
+                bottom input between hairlines.
+                Commands: /home (landing), /new, /list, /quit.
+                Landing is fully keyboard-operable: Down from the
+                title box selects recent rows / view-all, Enter
+                opens, Esc returns to the title box.
 
-    The header (cat, name, directory, model), the dashed input line
-    and the footer hint stay mounted across screens; only the body
-    container and footer text change. That is what makes screen
-    switches instant and keeps the chat transcript intact when the
-    user detours into /list and comes back with Esc.
+    The header (hollow mask, name, model, directory) never changes.
+    Only the body swaps; the bottom input + footer exist on the
+    chat screen (footer hints also show on list/new).
 
 INPUT ROUTING
-    Submitted text is dispatched by screen first, then by content:
-        - On the "new" screen, submitted text is a title.
-        - "/quit" exits, "/list" opens the selector, "/new" opens
-          title entry, any other "/..." is reported as unknown.
-        - Anything else is a chat message. On the welcome screen it
-          first creates a conversation (titled from the message),
-          then sends — matching "Type a message to start".
+    - Landing/new title box submitted -> create conversation
+      (empty title is rejected with a hint, nothing is created).
+    - Recent row / view-all clicked -> open conversation / list.
+    - Chat input: slash-commands dispatch; anything else is a
+      message to the active conversation. Plain messages can never
+      create a conversation implicitly.
 
-CURRENT STATE: STUB DATA, REAL UI
+CURRENT STATE: STUB DATA, REAL UI (Step 1)
     Conversations/messages come from commands.StubConversationStore
-    and replies are one fixed stub string. No database pool is
-    opened and no Gemini client is created here yet, so the TUI runs
-    standalone. When the services are ready, commands.py swaps its
-    internals and this file only gains streaming render updates.
+    and replies are one fixed stub string, shown after a brief
+    "thinking" pause with the input locked (the shape streaming
+    will take). No database pool or Gemini client yet.
 
 RELATION TO OTHER FILES
     - main.py instantiates ThreadLineApp and runs it.
-    - widgets.py: ThreadLineHeader, ConversationItem, ChatInput.
+    - widgets.py: ThreadLineHeader, RecentRow, ConversationItem,
+      MessageBlock, ChatInput.
     - styles.py: APP_CSS stylesheet + CLI_THEME Rich styles.
     - commands.py: cmd_* controllers; the only data source.
 """
@@ -53,29 +58,38 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
-from textual.widgets import Input, ListView, RichLog, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import Input, ListView, Static
 
 from backend.cli import commands
 from backend.cli.commands import StubConversationStore
-from backend.cli.styles import APP_CSS, CLI_THEME, PINK
-from backend.cli.widgets import ChatInput, ConversationItem, ThreadLineHeader
+from backend.cli.styles import APP_CSS, CLI_THEME
+from backend.cli.widgets import (
+    ChatInput,
+    ConversationItem,
+    MessageBlock,
+    StatusLine,
+    RecentRow,
+    ThreadLineHeader,
+    ViewAllLink,
+)
 
-# Footer hint per screen, copied from the mockup. The footer doubles
-# as the status line: errors replace the hint in pink until the next
-# action, so the layout never shifts.
+# Footer hint per screen. Landing has no footer (locked design);
+# the footer doubles as the status line on the other screens.
 FOOTERS = {
-    "welcome": "/list - view conversations  |  /new - create new  |  /quit - exit",
-    "list": "↑/↓ to navigate  •  Enter to select  •  Esc to cancel",
-    "new": "Press Enter to create  •  Esc to cancel",
-    "chat": "/list - switch conversations  |  /new - new chat  |  /quit - exit",
+    "landing": "",
+    "list": "↑↓ navigate  ·  Enter open  ·  Esc back",
+    "new": "Esc cancel",
+    "chat": "/home   /new   /list   /quit",
 }
 
-# Default model label for the header. In the wiring phase this comes
-# from Settings.GEMINI_MODEL; the string format is identical.
+# How many recent conversations the landing page shows.
+RECENT_LIMIT = 3
+
+# Default model label for the header. In the wiring phase this
+# comes from Settings.GEMINI_MODEL; the format is identical.
 DEFAULT_MODEL_ID = "gemini-3.1-flash-lite"
 
 
@@ -84,9 +98,11 @@ class ThreadLineApp(App):
     Root application: frame layout, screen state, input routing.
 
     State owned here (and nowhere else):
-        mode / previous_mode — current screen, and where Esc returns.
+        mode / previous_mode — current screen, where Esc returns.
         store — the stub data store handed to commands.py.
         current_conversation_id / _title — the active chat, if any.
+        _thinking — True while a (stub) reply is being generated;
+                    the chat input is locked meanwhile.
     """
 
     CSS = APP_CSS
@@ -95,6 +111,8 @@ class ThreadLineApp(App):
     BINDINGS = [
         Binding("escape", "cancel", show=False),
         Binding("ctrl+c", "interrupt", show=False, priority=True),
+        # Landing Up/Down is handled in on_key (landing only), so
+        # the /list selector keeps its native arrow navigation.
     ]
 
     def __init__(
@@ -105,20 +123,24 @@ class ThreadLineApp(App):
     ) -> None:
         """
         IN
-            store: stub data store; a seeded one is created when not
-                   supplied (tests inject their own).
+            store: stub data store; a seeded one is created when
+                   not supplied (tests inject their own).
             model_id: model identifier shown in the header.
-            cwd: directory shown in the header; defaults to the
-                 directory the CLI was launched from.
+            cwd: directory shown in the header.
         """
         super().__init__()
         self.store = store or StubConversationStore()
         self.model_id = model_id
         self.cwd = cwd or Path.cwd()
-        self.mode = "welcome"
-        self.previous_mode = "welcome"
+        self.mode = "landing"
+        self.previous_mode = "landing"
         self.current_conversation_id: int | None = None
         self.current_conversation_title: str | None = None
+        self._thinking = False
+        # Landing keyboard selection: -1 = title box, 0..n-1 =
+        # recent rows, n = view-all link.
+        self._landing_selection = -1
+        self._recent_ids: list[int] = []
 
     # ------------------------------------------------------------------
     # LAYOUT
@@ -129,53 +151,71 @@ class ThreadLineApp(App):
         Build the persistent frame and the four screen bodies.
 
         IMPORTANT
-            - All four bodies are mounted once and toggled with the
-              .hidden class. Nothing is rebuilt on screen switches,
-              so the RichLog transcript and list position survive.
+            - All bodies mount once and toggle with .hidden, so the
+              transcript and list position survive screen switches.
+            - Landing has no bottom input (locked design); the
+              input row belongs to the chat screen only.
         """
         with Vertical(id="frame"):
             yield ThreadLineHeader(cwd=self.cwd, model_id=self.model_id)
 
-            # Screen 1: welcome / fresh launch.
-            with Vertical(id="body-welcome", classes="body"):
-                yield Static("Welcome to ThreadLine", classes="heading")
+            # Screen 1: landing — title box + recent + view all.
+            with Vertical(id="body-landing", classes="body"):
+                yield Static("Welcome back", classes="heading")
                 yield Static(
-                    "Type a message to start, or use /list and /new.",
-                    classes="subheading",
+                    "Start a new conversation", classes="subheading"
                 )
+                yield Input(
+                    placeholder="Conversation title…",
+                    id="landing-title",
+                    classes="title-input",
+                )
+                yield Static(
+                    "Enter ↵ to create  ·  ↓ recent",
+                    classes="enter-hint",
+                )
+                yield Static(
+                    "Recent", id="recent-label", classes="section-label"
+                )
+                yield Vertical(id="recent-rows")
+                yield ViewAllLink()
 
-            # Screen 2: /list conversation selector.
+            # Screen 2: full conversation list.
             with Vertical(id="body-list", classes="body hidden"):
-                yield Static("Your Conversations", classes="heading")
+                yield Static("Conversations", classes="heading")
                 yield ListView(id="conversation-list")
                 yield Static("", id="list-empty", classes="subheading hidden")
 
-            # Screen 3: /new title entry.
+            # Screen 3: /new title entry (from inside chat).
             with Vertical(id="body-new", classes="body hidden"):
-                yield Static("New conversation title", classes="heading")
+                yield Static("New conversation", classes="heading")
+                yield Static("Give it a title", classes="subheading")
+                yield Input(
+                    placeholder="Conversation title…",
+                    id="new-title",
+                    classes="title-input",
+                )
                 yield Static(
-                    "e.g. Build a RAG pipeline", classes="subheading"
+                    "Enter ↵  to create", classes="enter-hint"
                 )
 
-            # Screen 4: active conversation transcript.
+            # Screen 4: active chat — Claude-style transcript.
             with Vertical(id="body-chat", classes="body hidden"):
-                yield RichLog(
-                    id="chat-log",
-                    markup=False,
-                    wrap=True,
-                    highlight=False,
-                )
+                yield VerticalScroll(id="transcript")
 
-            # Persistent input row + footer hint.
-            with Horizontal(id="input-row"):
+            # Bottom input: chat screen only.
+            with Horizontal(id="input-row", classes="hidden"):
                 yield Static(">", id="prompt")
-                yield ChatInput(id="user-input")
-            yield Static(FOOTERS["welcome"], id="footer")
+                yield ChatInput(
+                    id="user-input", placeholder="Message…"
+                )
+            yield Static("", id="footer", classes="hidden")
 
-    def on_mount(self) -> None:
-        """Apply the Rich theme and focus the input on startup."""
+    async def on_mount(self) -> None:
+        """Apply the Rich theme, load recents, focus the title box."""
         self.console.push_theme(CLI_THEME)
-        self.query_one("#user-input", ChatInput).focus()
+        await self._refresh_recent()
+        self.query_one("#landing-title", Input).focus()
 
     # ------------------------------------------------------------------
     # SCREEN SWITCHING
@@ -186,56 +226,176 @@ class ThreadLineApp(App):
         Switch the visible screen.
 
         IN
-            mode: one of "welcome", "list", "new", "chat".
+            mode: "landing", "list", "new" or "chat".
 
         IMPORTANT
-            - Entering list/new remembers the screen we came from so
-              Esc returns there (welcome or the active chat).
-            - The input is cleared, disabled on the list screen
-              (arrows + Enter drive it), and its placeholder becomes
-              the conversation title on the chat screen.
+            - Entering list/new remembers the screen we came from
+              so Esc returns there.
+            - Bottom input shows only in chat; footer shows on
+              list/new/chat, never on landing (locked design).
+            - Focus lands on the screen's primary control.
         """
-        if mode in ("list", "new") and self.mode in ("welcome", "chat"):
+        if mode in ("list", "new") and self.mode in ("landing", "chat"):
             self.previous_mode = self.mode
         self.mode = mode
 
-        for name in ("welcome", "list", "new", "chat"):
-            body = self.query_one(f"#body-{name}")
-            body.set_class(name != mode, "hidden")
-
+        for name in ("landing", "list", "new", "chat"):
+            self.query_one(f"#body-{name}").set_class(
+                name != mode, "hidden"
+            )
+        self.query_one(ThreadLineHeader).set_conversation(
+            self.current_conversation_title if mode == "chat" else None
+        )
+        self.query_one("#input-row").set_class(mode != "chat", "hidden")
+        self.query_one("#footer").set_class(mode == "landing", "hidden")
         self.clear_status()
-        user_input = self.query_one("#user-input", ChatInput)
-        user_input.value = ""
-        user_input.disabled = mode == "list"
-        user_input.placeholder = (
-            self.current_conversation_title or ""
-        ) if mode == "chat" else ""
 
-        if mode == "list":
+        if mode == "landing":
+            self._set_landing_selection(-1)
+            self.query_one("#landing-title", Input).focus()
+        elif mode == "list":
             self.query_one("#conversation-list", ListView).focus()
-        else:
+        elif mode == "new":
+            title_input = self.query_one("#new-title", Input)
+            title_input.value = ""
+            title_input.focus()
+        else:  # chat
+            user_input = self.query_one("#user-input", ChatInput)
+            user_input.value = ""
             user_input.focus()
 
     def set_status(self, message: str) -> None:
-        """Show a one-line notice in the footer, in pink."""
+        """
+        Show a one-line notice.
+
+        On landing (no footer) the notice goes into the title box
+        placeholder area via the enter-hint line; elsewhere it
+        replaces the footer hint until the next action.
+        """
+        if self.mode == "landing":
+            hint = self.query_one(
+                "#body-landing .enter-hint", Static
+            )
+            hint.update(message)
+            return
         footer = self.query_one("#footer", Static)
         footer.update(message)
         footer.add_class("status")
 
     def clear_status(self) -> None:
-        """Restore the current screen's footer hint."""
+        """Restore the current screen's hint/footer text."""
+        hint = self.query_one("#body-landing .enter-hint", Static)
+        hint.update("Enter ↵ to create  ·  ↓ recent")
         footer = self.query_one("#footer", Static)
         footer.update(FOOTERS[self.mode])
         footer.remove_class("status")
 
     def action_cancel(self) -> None:
-        """Esc: leave /list or /new, back to the previous screen."""
+        """
+        Esc: leave list/new; on landing, back to the title box.
+        """
         if self.mode in ("list", "new"):
             self.show_mode(self.previous_mode)
+        elif self.mode == "landing":
+            self._set_landing_selection(-1)
+            self.query_one("#landing-title", Input).focus()
 
     def action_interrupt(self) -> None:
         """Ctrl+C: hint at /quit instead of killing the TUI."""
-        self.set_status("Use /quit to exit.")
+        if self.mode != "landing":
+            self.set_status("Use /quit to exit.")
+
+    # ------------------------------------------------------------------
+    # LANDING
+    # ------------------------------------------------------------------
+
+    async def _refresh_recent(self) -> None:
+        """
+        Reload the landing page's recent conversations (max 3).
+
+        With no conversations yet, the Recent section and the
+        view-all link hide — only the title box remains.
+        """
+        _message, conversations = commands.cmd_list_conversations(
+            self.store
+        )
+        recent = conversations[:RECENT_LIMIT]
+        self._recent_ids = [c["id"] for c in recent]
+        container = self.query_one("#recent-rows", Vertical)
+        await container.remove_children()
+        for conversation in recent:
+            await container.mount(RecentRow(conversation))
+        has_recent = bool(recent)
+        self.query_one("#recent-label").set_class(
+            not has_recent, "hidden"
+        )
+        container.set_class(not has_recent, "hidden")
+        self.query_one("#view-all").set_class(
+            not has_recent, "hidden"
+        )
+
+    # -- Landing keyboard navigation --------------------------------
+    # Selection index: -1 title box, 0..n-1 recent, n view-all.
+
+    def _set_landing_selection(self, index: int) -> None:
+        """Paint the grey band + ">" on the selected landing row."""
+        self._landing_selection = index
+        for i, row in enumerate(self.query(RecentRow)):
+            row.set_selected(i == index)
+        self.query_one("#view-all").set_class(
+            index == len(self._recent_ids) and bool(self._recent_ids),
+            "selected",
+        )
+
+    def on_key(self, event: Any) -> None:
+        """
+        Landing-only Up/Down navigation.
+
+        IMPORTANT
+            - Only intercepts on the landing screen; every other
+              screen (especially /list) keeps native arrow keys.
+        """
+        if self.mode != "landing":
+            return
+        if event.key == "down":
+            event.prevent_default()
+            event.stop()
+            self.action_landing_down()
+        elif event.key == "up":
+            event.prevent_default()
+            event.stop()
+            self.action_landing_up()
+
+    def action_landing_down(self) -> None:
+        """Down: title box -> recent rows -> view-all."""
+        if self.mode != "landing" or not self._recent_ids:
+            return
+        last = len(self._recent_ids)  # view-all index
+        self._set_landing_selection(
+            min(self._landing_selection + 1, last)
+        )
+
+    def action_landing_up(self) -> None:
+        """Up: back toward the title box."""
+        if self.mode != "landing":
+            return
+        self._set_landing_selection(
+            max(self._landing_selection - 1, -1)
+        )
+        if self._landing_selection == -1:
+            self.query_one("#landing-title", Input).focus()
+
+    async def on_recent_row_opened(
+        self, event: RecentRow.Opened
+    ) -> None:
+        """A recent conversation was clicked: open it."""
+        await self.open_conversation(event.conversation_id)
+
+    async def on_view_all_link_pressed(
+        self, event: ViewAllLink.Pressed
+    ) -> None:
+        """View-all link clicked: open the full list."""
+        await self.open_list()
 
     # ------------------------------------------------------------------
     # INPUT ROUTING
@@ -243,51 +403,75 @@ class ThreadLineApp(App):
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         """
-        Route one submitted line by screen, then by content.
+        Route one submitted line by which input sent it.
 
         FLOW
-            1. On the "new" screen the line is a conversation title.
-            2. Slash-commands dispatch to their handlers.
-            3. Anything else is a chat message.
+            1. Title boxes (landing/new): create the conversation.
+               Empty title -> hint, nothing created.
+            2. Chat input: slash-commands dispatch; anything else
+               is a message to the active conversation.
         """
         text = event.value.strip()
         event.input.value = ""
-        if not text:
+
+        if event.input.id == "landing-title" and (
+            self._landing_selection >= 0
+        ):
+            # Enter on a keyboard-selected row/link opens it
+            # instead of creating from the (empty) title box.
+            if self._landing_selection < len(self._recent_ids):
+                await self.open_conversation(
+                    self._recent_ids[self._landing_selection]
+                )
+            else:
+                await self.open_list()
+            return
+
+        if event.input.id in ("landing-title", "new-title"):
+            if not text:
+                self.set_status("Give it a title first.")
+                event.input.focus()
+                return
+            self.clear_status()
+            await self.create_conversation(text)
+            return
+
+        # Chat input from here on.
+        if not text or self._thinking:
             return
         self.clear_status()
-
-        if self.mode == "new":
-            self.create_conversation(text)
-            return
-
         command = text.lower()
         if command == "/quit":
             self.exit()
+        elif command == "/home":
+            await self._refresh_recent()
+            self.show_mode("landing")
         elif command == "/list":
             await self.open_list()
         elif command == "/new":
             self.show_mode("new")
         elif command.startswith("/"):
             self.set_status(
-                f"Unknown command: {text}  •  use /list, /new or /quit"
+                f"Unknown command: {text}  ·  "
+                "use /home, /new, /list or /quit"
             )
         else:
-            self.send_message(text)
+            await self.send_message(text)
 
     # ------------------------------------------------------------------
-    # /list FLOW
+    # LIST FLOW
     # ------------------------------------------------------------------
 
     async def open_list(self) -> None:
         """
-        Load conversations from commands.py and show the selector.
+        Load conversations and show the full selector.
 
-        IMPORTANT
-            - Rows are rebuilt on every open so new conversations
-              and updated relative times always show.
-            - An empty store shows a hint instead of a blank list.
+        Rows rebuild on every open so new conversations and
+        updated relative times always show.
         """
-        message, conversations = commands.cmd_list_conversations(self.store)
+        message, conversations = commands.cmd_list_conversations(
+            self.store
+        )
         list_view = self.query_one("#conversation-list", ListView)
         await list_view.clear()
         for conversation in conversations:
@@ -299,7 +483,7 @@ class ThreadLineApp(App):
             list_view.index = 0
         else:
             empty_note.update(
-                "No conversations yet. Esc, then /new to create one."
+                "No conversations yet. Esc, then give one a title."
             )
             empty_note.remove_class("hidden")
 
@@ -311,28 +495,35 @@ class ThreadLineApp(App):
     def on_list_view_highlighted(
         self, event: ListView.Highlighted
     ) -> None:
-        """Move the ">" marker when the highlight moves."""
+        """Move the "›" marker when the highlight moves."""
         self._refresh_row_markers(event.list_view.index)
 
     def _refresh_row_markers(self, highlighted: int | None) -> None:
-        """Set the ">" marker on exactly the highlighted row."""
+        """Set the "›" marker on exactly the highlighted row."""
         for index, row in enumerate(self.query(ConversationItem)):
             row.set_marker(index == highlighted)
 
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        """
-        Open the conversation chosen with Enter in /list.
-
-        FLOW
-            1. Validate the pick through commands.py.
-            2. Remember it as the active conversation.
-            3. Re-render its history into the RichLog, show chat.
-        """
+    async def on_list_view_selected(
+        self, event: ListView.Selected
+    ) -> None:
+        """Open the conversation chosen with Enter in the list."""
         row = event.item
-        if not isinstance(row, ConversationItem):
-            return
+        if isinstance(row, ConversationItem):
+            await self.open_conversation(row.conversation_id)
+
+    # ------------------------------------------------------------------
+    # OPEN / CREATE CONVERSATION
+    # ------------------------------------------------------------------
+
+    async def open_conversation(self, conversation_id: int) -> None:
+        """
+        Make a conversation active and show its chat.
+
+        IN
+            conversation_id: id from a recent row or list row.
+        """
         message, conversation = commands.cmd_select_conversation(
-            self.store, row.conversation_id
+            self.store, conversation_id
         )
         if conversation is None:
             self.set_status(message)
@@ -342,98 +533,95 @@ class ThreadLineApp(App):
         history = commands.cmd_fetch_history(
             self.store, conversation["id"]
         )
-        self._render_history(history)
+        await self._render_history(history)
         self.show_mode("chat")
 
-    # ------------------------------------------------------------------
-    # /new FLOW
-    # ------------------------------------------------------------------
-
-    def create_conversation(self, title: str) -> None:
+    async def create_conversation(self, title: str) -> None:
         """
-        Create a conversation from the /new title and enter it.
+        Create a conversation from a title box and enter its chat.
 
         IN
-            title: non-empty title typed on the "new" screen.
+            title: non-empty title (empty is rejected earlier).
         """
         _message, conversation = commands.cmd_create_conversation(
             self.store, title
         )
         self.current_conversation_id = conversation["id"]
         self.current_conversation_title = conversation["title"]
-        self._render_history([])
+        await self._render_history([])
         self.show_mode("chat")
 
     # ------------------------------------------------------------------
     # CHAT FLOW
     # ------------------------------------------------------------------
 
-    def send_message(self, text: str) -> None:
+    async def send_message(self, text: str) -> None:
         """
-        Send one chat message and render the completed turn.
+        Send one message; show "thinking", then the stub reply.
 
         IN
             text: the user's message, stripped and non-empty.
 
         IMPORTANT
-            - From the welcome screen there is no active conversation
-              yet, so one is created first, titled from the message
-              (truncated) — "Type a message to start".
-            - Stub phase: commands.cmd_send_message returns the
-              finished turn, including the fixed stub reply. In the
-              wiring phase this becomes a streamed render.
+            - Only reachable inside a conversation: plain messages
+              never create one implicitly (locked design).
+            - Input locks while thinking — the shape the real
+              streaming turn will take in the wiring phase.
         """
         if self.current_conversation_id is None:
-            title = text if len(text) <= 40 else text[:37].rstrip() + "..."
-            _message, conversation = commands.cmd_create_conversation(
-                self.store, title
-            )
-            self.current_conversation_id = conversation["id"]
-            self.current_conversation_title = conversation["title"]
-            self._render_history([])
-
-        if self.mode != "chat":
-            self.show_mode("chat")
-
-        message, turn = commands.cmd_send_message(
-            self.store, self.current_conversation_id, text
-        )
-        if turn is None:
-            self.set_status(message)
+            self.set_status("Start a conversation first.")
             return
-        user_message, assistant_message = turn
-        self._write_message("You", user_message["content"])
-        self._write_message("ThreadLine", assistant_message["content"])
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.mount(MessageBlock("user", text))
+        thinking = StatusLine("pink", "Thinking…")
+        await transcript.mount(thinking)
+        transcript.scroll_end(animate=False)
 
-    def _render_history(self, messages: list[dict[str, Any]]) -> None:
+        self._thinking = True
+        user_input = self.query_one("#user-input", ChatInput)
+        user_input.disabled = True
+
+        def finish() -> None:
+            """Record the turn and swap thinking for the reply."""
+            message, turn = commands.cmd_send_message(
+                self.store, self.current_conversation_id, text
+            )
+            thinking.remove()
+            self._thinking = False
+            user_input.disabled = False
+            user_input.focus()
+            if turn is None:
+                self.set_status(message)
+                return
+            _user_message, assistant_message = turn
+            self.run_worker(
+                self._append_reply(assistant_message["content"])
+            )
+
+        self.set_timer(0.6, finish)
+
+    async def _append_reply(self, content: str) -> None:
+        """Append the assistant's message block and scroll to it."""
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.mount(MessageBlock("assistant", content))
+        transcript.scroll_end(animate=False)
+
+    async def _render_history(
+        self, messages: list[dict[str, Any]]
+    ) -> None:
         """
-        Clear the transcript and re-render a conversation's history.
+        Re-render the transcript (title lives in header meta).
 
         IN
-            messages: message dicts in chronological order, as
-                      returned by commands.cmd_fetch_history.
+            messages: message dicts in chronological order.
         """
-        log = self.query_one("#chat-log", RichLog)
-        log.clear()
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.remove_children()
         for message in messages:
-            label = "You" if message["role"] == "user" else "ThreadLine"
             content = message["content"]
             if message.get("status") == "failed" and not content:
                 content = "(generation failed)"
-            self._write_message(label, content)
-
-    def _write_message(self, label: str, content: str) -> None:
-        """
-        Append one labelled message block to the transcript.
-
-        IN
-            label: "You" or "ThreadLine" (rendered pink + bold).
-            content: message text, rendered literally — Rich Text
-                     objects are used throughout so brackets or
-                     markup in user/model text can never break or
-                     restyle the transcript.
-        """
-        log = self.query_one("#chat-log", RichLog)
-        log.write(Text(label, style=f"bold {PINK}"))
-        log.write(Text(content))
-        log.write(Text(""))
+            await transcript.mount(
+                MessageBlock(message["role"], content)
+            )
+        transcript.scroll_end(animate=False)
