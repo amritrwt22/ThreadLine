@@ -509,11 +509,17 @@ class MessageBlock(Vertical):
         super().__init__(
             classes="msg-user" if is_user else "msg-ai"
         )
-        self._content = f">  {content}" if is_user else content
+        if is_user:
+            # Orange ">" arrow, one space, then white text.
+            self._content = Text()
+            self._content.append("> ", style=f"bold {ORANGE}")
+            self._content.append(content)
+        else:
+            self._content = Text(content)
 
     def compose(self) -> ComposeResult:
         """The message body only — bands/prefix carry the role."""
-        yield Static(Text(self._content), classes="msg-body")
+        yield Static(self._content, classes="msg-body")
 
 
 class StatusLine(Static):
