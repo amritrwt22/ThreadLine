@@ -8,12 +8,13 @@ PURPOSE
     thin adapter: when the real services are ready, only this file
     changes and the screens stay exactly as they are.
 
-CURRENT STATE: STUB IMPLEMENTATION
-    The chat and summarization services are not finished yet, so for
-    now every cmd_* function works against StubConversationStore, an
-    in-memory store seeded with sample conversations. Nothing here
-    opens a database connection or calls Gemini, which means the TUI
-    runs standalone with no .env, no Postgres and no API key.
+CURRENT STATE: REAL CONVERSATIONS, STUB CHAT (2026-12-24)
+    Conversation CRUD + history read go through the real backend
+    (conversation_service + message_repository) via
+    RealConversationStore. Sending still returns STUB_REPLY and is
+    not saved — chat_service wiring is the next phase. If boot
+    cannot reach the database, main.py falls back to
+    StubConversationStore with loud warnings (Claude-style).
 
     Sending a message appends the user message and ONE FIXED stub
     reply (STUB_REPLY). It is deliberately not an echo, so the chat
@@ -234,6 +235,24 @@ class StubConversationStore:
         messages = self._messages.get(conversation_id, [])
         return [dict(m) for m in messages[-limit:]]
 
+    def rename_conversation(
+        self, conversation_id: int, title: str
+    ) -> dict[str, Any] | None:
+        """Rename one conversation; None if missing."""
+        conversation = self._conversations.get(conversation_id)
+        if conversation is None:
+            return None
+        conversation["title"] = title
+        return dict(conversation)
+
+    def delete_conversation(self, conversation_id: int) -> bool:
+        """Delete one conversation; False if missing."""
+        if conversation_id not in self._conversations:
+            return False
+        del self._conversations[conversation_id]
+        self._messages.pop(conversation_id, None)
+        return True
+
     def send_message(
         self, conversation_id: int, user_content: str
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
@@ -255,6 +274,114 @@ class StubConversationStore:
         )
 
 
+
+# -----------------------------------------------------------------------------
+# REAL STORE (PostgreSQL via conversation_service)
+# -----------------------------------------------------------------------------
+
+class RealConversationStore:
+    """
+    Real conversation data through the backend service layer.
+
+    INTENT
+        Same interface as StubConversationStore, so app.py and the
+        cmd_* controllers do not care which store they hold. All
+        five conversation_service functions are used; history comes
+        from message_repository.get_conversation_messages (no
+        service wrapper exists for it).
+
+    IMPORTANT
+        - Backend is sync (psycopg). app.py runs these calls in ONE
+          worker thread (asyncio.to_thread) so the UI thread never
+          freezes; the app handles one request at a time, so one
+          worker is enough (locked decision, 2026-12-24).
+        - send_message is still stub: reply is STUB_REPLY, nothing
+          is written to the database yet.
+    """
+
+    def __init__(self, pool: Any) -> None:
+        """
+        IN
+            pool: open psycopg ConnectionPool (owned by main.py,
+                  which also closes it on exit).
+        """
+        self._pool = pool
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Active conversations, last activity (updated_at) first."""
+        from backend.services import conversation_service
+        return conversation_service.list_conversations(
+            self._pool, limit=limit
+        )
+
+    def create_conversation(self, title: str) -> dict[str, Any]:
+        """Create an empty conversation (kept even if never used)."""
+        from backend.services import conversation_service
+        return conversation_service.create_conversation(
+            self._pool, title
+        )
+
+    def get_conversation(
+        self, conversation_id: int
+    ) -> dict[str, Any] | None:
+        """One active conversation by id, or None."""
+        from backend.services import conversation_service
+        return conversation_service.get_conversation(
+            self._pool, conversation_id
+        )
+
+    def rename_conversation(
+        self, conversation_id: int, title: str
+    ) -> dict[str, Any] | None:
+        """Rename; None if missing/deleted."""
+        from backend.services import conversation_service
+        return conversation_service.rename_conversation(
+            self._pool, conversation_id, title
+        )
+
+    def delete_conversation(self, conversation_id: int) -> bool:
+        """Soft-delete; False if missing/already deleted."""
+        from backend.services import conversation_service
+        return conversation_service.delete_conversation(
+            self._pool, conversation_id
+        )
+
+    def fetch_history(
+        self, conversation_id: int, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        """
+        Latest `limit` messages, chronological (display only).
+
+        Locked decision: display latest 10; Gemini context is
+        built separately by the backend and is not limited here.
+        """
+        from backend.db.repositories import message_repository
+        with self._pool.connection() as conn:
+            return message_repository.get_conversation_messages(
+                conn, conversation_id, limit=limit
+            )
+
+    def send_message(
+        self, conversation_id: int, user_content: str
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """
+        Stub turn: fixed reply, NOT saved (chat wiring is next).
+
+        OUT
+            (user, assistant) dicts shaped like message rows, or
+            None if the conversation no longer exists.
+        """
+        if self.get_conversation(conversation_id) is None:
+            return None
+        now = datetime.now(timezone.utc)
+        user = {"id": 0, "conversation_id": conversation_id,
+                "turn_id": None, "role": "user",
+                "content": user_content, "status": "completed",
+                "created_at": now}
+        assistant = dict(user, role="assistant", content=STUB_REPLY)
+        return user, assistant
+
+
 # -----------------------------------------------------------------------------
 # COMMAND CONTROLLERS
 # -----------------------------------------------------------------------------
@@ -267,7 +394,7 @@ class StubConversationStore:
 # will be injected into this module at that point, not into app.py).
 
 def cmd_list_conversations(
-    store: StubConversationStore,
+    store: Any,
 ) -> tuple[str, list[dict[str, Any]]]:
     """
     List conversations for the /list selector, most recent first.
@@ -285,7 +412,7 @@ def cmd_list_conversations(
 
 
 def cmd_create_conversation(
-    store: StubConversationStore,
+    store: Any,
     title: str,
 ) -> tuple[str, dict[str, Any]]:
     """
@@ -303,7 +430,7 @@ def cmd_create_conversation(
 
 
 def cmd_select_conversation(
-    store: StubConversationStore,
+    store: Any,
     conversation_id: int,
 ) -> tuple[str, dict[str, Any] | None]:
     """
@@ -323,9 +450,9 @@ def cmd_select_conversation(
 
 
 def cmd_fetch_history(
-    store: StubConversationStore,
+    store: Any,
     conversation_id: int,
-    limit: int = 50,
+    limit: int = 10,
 ) -> list[dict[str, Any]]:
     """
     Load a conversation's messages for the chat transcript.
@@ -343,7 +470,7 @@ def cmd_fetch_history(
 
 
 def cmd_send_message(
-    store: StubConversationStore,
+    store: Any,
     conversation_id: int,
     user_content: str,
 ) -> tuple[str, tuple[dict[str, Any], dict[str, Any]] | None]:
@@ -369,3 +496,33 @@ def cmd_send_message(
     if turn is None:
         return f"Conversation {conversation_id} not found.", None
     return "Message sent.", turn
+
+
+def cmd_rename_conversation(
+    store: Any, conversation_id: int, title: str
+) -> tuple[str, dict[str, Any] | None]:
+    """
+    Rename the active conversation (/rename <title>).
+
+    OUT
+        (message, conversation) — None if it no longer exists.
+    """
+    conversation = store.rename_conversation(conversation_id, title)
+    if conversation is None:
+        return f"Conversation {conversation_id} not found.", None
+    return f"Renamed to '{title}'.", conversation
+
+
+def cmd_delete_conversation(
+    store: Any, conversation_id: int
+) -> tuple[str, bool]:
+    """
+    Delete the active conversation (after y/n confirmation).
+
+    OUT
+        (message, deleted) — soft delete in the real store.
+    """
+    deleted = store.delete_conversation(conversation_id)
+    if not deleted:
+        return f"Conversation {conversation_id} not found.", False
+    return "Conversation deleted.", True
