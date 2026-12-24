@@ -221,6 +221,12 @@ ConversationItem.--highlight .row-title {{ text-style: bold; }}
 .status-pink {{ color: {STATUS_PINK}; text-style: italic; }}
 .status-warn {{ color: {WARN_AMBER}; }}
 .status-ok {{ color: {OK_GREEN}; }}
+.sub-line {{ color: {MUTED}; padding: 0 1; margin-bottom: 1; }}
+.thinking-spinner {{ color: {ORANGE}; text-style: italic; padding: 0 1; margin-bottom: 1; }}
+.msg-markdown {{ background: transparent; padding: 0; margin: 0; }}
+#command-menu {{ height: auto; padding: 0 1; }}
+.menu-row {{ height: 1; padding: 0 1; }}
+.menu-row.selected {{ background: {SELECTED_BAND}; }}
 
 /* Bottom input + footer (chat screen; hints elsewhere) --------------- */
 #input-row {{
