@@ -1,59 +1,70 @@
 """
-backend/cli/main.py — Application entry point for the Threadline TUI.
+backend/cli/main.py — Entry point for the ThreadLine terminal UI.
 
-This module serves as the primary launcher for the Threadline command-line
-interface. It boots up the Textual-based full-screen application.
+PURPOSE
+    The thinnest file in the CLI: it creates the Textual application
+    defined in app.py and runs it. Everything else — screens, input
+    routing, data — lives in app.py / commands.py / widgets.py.
+
+RUN IT (from the repository root)
+    python -m backend.cli.main
+    python -m backend.cli          (same thing, via __main__.py)
 
 RESPONSIBILITIES
-    - Import the root ThreadLineApp class.
-    - Expose a clean, standard entry point script execution.
-    - Handle top-level exceptions or graceful exits (e.g., Ctrl+C).
+    - Configure logging so log output can never corrupt the TUI:
+      records go to a temp file, never to the terminal.
+    - Instantiate ThreadLineApp and start its event loop.
+    - Exit cleanly on Ctrl+C at the process level.
 
-COORDINATION WITH OTHER FILES
-    - backend/cli/app.py:
-        Imports and runs the ThreadLineApp class defined there, which manages
-        the layout, widgets, and event loop.
+RELATION TO OTHER FILES
+    - app.py: ThreadLineApp, the whole UI.
+    - Future wiring phase: this is where Settings, the PostgreSQL
+      pool and the Gemini client will be created and injected into
+      the app/commands layer, and closed after run() returns. In
+      the current stub phase none of that is needed to start.
 
 IMPORTANT
-    - This file is kept intentionally thin (less than 30 lines). All UI layout, 
-      styling, and event handling belong in app.py and widgets.py.
-    - All business/database logic belongs in commands.py and the repositories.
+    - Keep this file thin. If logic is growing here, it belongs in
+      app.py (UI behaviour) or commands.py (data operations).
 """
 
-import sys
 import logging
+import sys
+import tempfile
+from pathlib import Path
+
 from backend.cli.app import ThreadLineApp
 
-# Configure basic logging to prevent terminal background noise from breaking the TUI
-logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+# Logs must never print into the full-screen TUI, so they are written
+# to a file in the system temp directory instead of stderr.
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    filename=str(Path(tempfile.gettempdir()) / "threadline-cli.log"),
+)
 logger = logging.getLogger(__name__)
 
 
 def main() -> None:
     """
-    Bootstrap and run the ThreadLine TUI application.
+    Bootstrap and run the ThreadLine TUI.
 
-    IMPORTANT
-        - Instantiates the ThreadLineApp class.
-        - Calls .run() to start the Textual reactive event loop.
-    
     FLOW
-        1. Create app instance.
-        2. Start event loop and render full-screen TUI.
-        3. Clean up resources on exit.
+        1. Create the app (stub store is created inside it).
+        2. app.run() starts the Textual event loop and blocks until
+           the user quits with /quit.
+        3. Unexpected errors are logged and exit with code 1;
+           KeyboardInterrupt exits quietly with code 0.
     """
     try:
         app = ThreadLineApp()
         app.run()
-    except Exception as e:
-        logger.exception("An unhandled error occurred while running ThreadLine CLI.")
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except Exception:
+        logger.exception("Unhandled error while running ThreadLine CLI.")
         sys.exit(1)
 
 
 if __name__ == "__main__":
-    # Standard Python entry point check
-    try:
-        main()
-    except KeyboardInterrupt:
-        # Graceful handling of Ctrl+C at the process level
-        sys.exit(0)
+    main()
