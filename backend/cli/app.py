@@ -68,13 +68,24 @@ from backend.cli.commands import StubConversationStore
 from backend.cli.styles import APP_CSS, CLI_THEME
 from backend.cli.widgets import (
     ChatInput,
+    CommandMenu,
     ConversationItem,
     MessageBlock,
     StatusLine,
+    SubLine,
     RecentRow,
+    ThinkingSpinner,
     ThreadLineHeader,
     ViewAllLink,
 )
+
+# Slash commands shown in the autocomplete menu (chat input).
+COMMANDS = [
+    ("/home", "back to landing"),
+    ("/new", "new conversation"),
+    ("/list", "all conversations"),
+    ("/quit", "exit"),
+]
 
 # Footer hint per screen. Landing has no footer (locked design);
 # the footer doubles as the status line on the other screens.
@@ -141,6 +152,11 @@ class ThreadLineApp(App):
         # recent rows, n = view-all link.
         self._landing_selection = -1
         self._recent_ids: list[int] = []
+        # Command menu + message history (chat screen).
+        self._menu_items: list[tuple[str, str]] = []
+        self._menu_selected = 0
+        self._history: list[str] = []
+        self._history_index: int | None = None
 
     # ------------------------------------------------------------------
     # LAYOUT
@@ -203,6 +219,9 @@ class ThreadLineApp(App):
             with Vertical(id="body-chat", classes="body hidden"):
                 yield VerticalScroll(id="transcript")
 
+            # Command autocomplete menu (chat, while typing "/").
+            yield CommandMenu(id="command-menu", classes="hidden")
+
             # Bottom input: chat screen only.
             with Horizontal(id="input-row", classes="hidden"):
                 yield Static(">", id="prompt")
@@ -247,6 +266,8 @@ class ThreadLineApp(App):
             self.current_conversation_title if mode == "chat" else None
         )
         self.query_one("#input-row").set_class(mode != "chat", "hidden")
+        if mode != "chat":
+            self._close_menu()
         self.query_one("#footer").set_class(mode == "landing", "hidden")
         self.clear_status()
 
@@ -349,12 +370,16 @@ class ThreadLineApp(App):
 
     def on_key(self, event: Any) -> None:
         """
-        Landing-only Up/Down navigation.
+        Landing Up/Down; chat command-menu + history keys.
 
         IMPORTANT
-            - Only intercepts on the landing screen; every other
-              screen (especially /list) keeps native arrow keys.
+            - /list keeps native arrow keys (never intercepted).
+            - Chat: menu open -> Up/Down/Tab/Esc drive the menu;
+              menu closed -> Up/Down recall message history.
         """
+        if self.mode == "chat":
+            self._chat_key(event)
+            return
         if self.mode != "landing":
             return
         if event.key == "down":
@@ -365,6 +390,78 @@ class ThreadLineApp(App):
             event.prevent_default()
             event.stop()
             self.action_landing_up()
+
+    # -- Chat: command menu + history -------------------------------
+
+    def _close_menu(self) -> None:
+        """Hide the command menu and clear its state."""
+        self._menu_items = []
+        self._menu_selected = 0
+        menu = self.query("#command-menu")
+        if menu:
+            menu.first().set_class(True, "hidden")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Filter the command menu as the user types "/" in chat."""
+        if event.input.id != "user-input" or self.mode != "chat":
+            return
+        value = event.value
+        if value.startswith("/") and " " not in value:
+            self._menu_items = [
+                c for c in COMMANDS if c[0].startswith(value)
+            ]
+            self._menu_selected = 0
+            self.query_one(CommandMenu).show(
+                self._menu_items, self._menu_selected
+            )
+        else:
+            self._close_menu()
+
+    def _chat_key(self, event: Any) -> None:
+        """Menu keys when open; history recall when closed."""
+        user_input = self.query_one("#user-input", ChatInput)
+        if self._menu_items:
+            if event.key in ("down", "up"):
+                event.prevent_default(); event.stop()
+                step = 1 if event.key == "down" else -1
+                self._menu_selected = (
+                    self._menu_selected + step
+                ) % len(self._menu_items)
+                self.query_one(CommandMenu).show(
+                    self._menu_items, self._menu_selected
+                )
+            elif event.key == "tab":
+                event.prevent_default(); event.stop()
+                user_input.value = self._menu_items[
+                    self._menu_selected
+                ][0]
+                user_input.cursor_position = len(user_input.value)
+            elif event.key == "escape":
+                event.prevent_default(); event.stop()
+                self._close_menu()
+            return
+        # History: Up recalls older, Down newer, Esc clears.
+        if event.key == "up" and self._history:
+            event.prevent_default(); event.stop()
+            if self._history_index is None:
+                self._history_index = len(self._history) - 1
+            else:
+                self._history_index = max(
+                    0, self._history_index - 1
+                )
+            user_input.value = self._history[self._history_index]
+            user_input.cursor_position = len(user_input.value)
+        elif event.key == "down" and self._history_index is not None:
+            event.prevent_default(); event.stop()
+            self._history_index += 1
+            if self._history_index >= len(self._history):
+                self._history_index = None
+                user_input.value = ""
+            else:
+                user_input.value = self._history[
+                    self._history_index
+                ]
+            user_input.cursor_position = len(user_input.value)
 
     def action_landing_down(self) -> None:
         """Down: title box -> recent rows -> view-all."""
@@ -571,9 +668,11 @@ class ThreadLineApp(App):
         if self.current_conversation_id is None:
             self.set_status("Start a conversation first.")
             return
+        self._history.append(text)
+        self._history_index = None
         transcript = self.query_one("#transcript", VerticalScroll)
         await transcript.mount(MessageBlock("user", text))
-        thinking = StatusLine("pink", "Thinking…")
+        thinking = ThinkingSpinner()
         await transcript.mount(thinking)
         transcript.scroll_end(animate=False)
 
@@ -604,6 +703,7 @@ class ThreadLineApp(App):
         """Append the assistant's message block and scroll to it."""
         transcript = self.query_one("#transcript", VerticalScroll)
         await transcript.mount(MessageBlock("assistant", content))
+        await transcript.mount(SubLine("Stub reply · not saved"))
         transcript.scroll_end(animate=False)
 
     async def _render_history(
@@ -623,5 +723,9 @@ class ThreadLineApp(App):
                 content = "(generation failed)"
             await transcript.mount(
                 MessageBlock(message["role"], content)
+            )
+        if messages:
+            await transcript.mount(
+                SubLine(f"Loaded {len(messages)} previous messages")
             )
         transcript.scroll_end(animate=False)
