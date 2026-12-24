@@ -67,6 +67,7 @@ SELECTED_BAND = "#343437" # Highlighted row (list + landing recent).
 STATUS_PINK = "#ff7896"
 WARN_AMBER = "#f0c83c"
 OK_GREEN = "#78dc96"
+COMMAND_BLUE = "#64b4ff"  # Commands only: footer + typed command.
 
 # -----------------------------------------------------------------------------
 # RICH THEME (semantic styles for styled text)
@@ -101,20 +102,20 @@ CLI_THEME = Theme(
 APP_CSS = f"""
 Screen {{
     background: {BACKGROUND};
-    padding: 1;
+    padding: 0 1;
 }}
 
+/* No border (Claude style): 1-cell padding, content from edge. */
 #frame {{
-    background: {SURFACE};
-    border: round {FRAME_BORDER};
-    padding: 0 2;
+    background: {BACKGROUND};
+    border: none;
+    padding: 0;
     height: 1fr;
 }}
 
 /* Header (persistent, never changes) ------------------------------- */
 #header {{
     height: 9;
-    border-bottom: solid {HAIRLINE};
 }}
 #mask-logo {{ width: 26; height: 8; }}
 #brand {{ width: 1fr; padding: 1 0 0 2; }}
@@ -124,7 +125,7 @@ Screen {{
 /* Screen bodies ------------------------------------------------------ */
 .body {{
     height: 1fr;
-    padding: 1 4;
+    padding: 1 0;
     scrollbar-size: 0 0;
 }}
 .hidden {{ display: none; }}
@@ -142,6 +143,7 @@ Screen {{
 
 /* Title box (landing + /new) ----------------------------------------- */
 .title-input {{
+    width: 70%;
     background: {INPUT_SURFACE};
     border: round {INPUT_BORDER};
     color: {FOREGROUND};
@@ -153,21 +155,22 @@ Screen {{
 .enter-hint .key {{ color: {ORANGE}; }}
 
 /* Landing recent rows + view-all link -------------------------------- */
+#recent-rows {{ height: auto; }}
 .recent-row {{
-    height: 2;
+    height: 1;
     padding: 0 1;
-    border-bottom: solid {HAIRLINE};
+    margin-bottom: 1;
 }}
 .recent-row:hover {{ background: {SELECTED_BAND}; }}
 .recent-row.selected {{ background: {SELECTED_BAND}; }}
-.recent-marker {{ width: 3; color: {FOREGROUND}; text-style: bold; }}
+.recent-marker {{ width: 2; color: {FOREGROUND}; text-style: bold; }}
 .recent-title {{ width: 1fr; color: {FOREGROUND}; }}
 .recent-row.selected .recent-title {{ text-style: bold; }}
 .recent-time {{ width: auto; color: {FAINT}; }}
 #view-all {{
     color: {ORANGE};
-    margin-top: 0;
-    height: 2;
+    margin: 0 0 0 3;
+    height: 1;
 }}
 #view-all:hover {{ text-style: bold; }}
 #view-all.selected {{ background: {SELECTED_BAND}; text-style: bold; }}
@@ -194,7 +197,7 @@ ConversationItem.--highlight .row-title {{ text-style: bold; }}
 .row-time {{ width: auto; color: {FAINT}; }}
 
 /* Chat: Claude-style (user band, AI plain, status colours) ------ */
-#body-chat {{ padding: 1 0; margin: 0 -2; }}
+#body-chat {{ padding: 1 0; }}
 #transcript {{
     height: 1fr;
     scrollbar-size: 0 0;
@@ -202,17 +205,19 @@ ConversationItem.--highlight .row-title {{ text-style: bold; }}
 }}
 .msg-user {{
     background: {USER_BAND};
-    padding: 0 2;
+    padding: 0 1;
     margin-bottom: 1;
     height: auto;
 }}
 .msg-ai {{
-    padding: 0 2;
+    padding: 0 1;
     margin-bottom: 1;
     height: auto;
 }}
 .msg-body {{ color: {FOREGROUND}; }}
-.status-line {{ padding: 0 2; margin-bottom: 1; }}
+.msg-user .msg-body {{ text-style: bold; }}
+.msg-ai .msg-body {{ color: #d8d8de; }}
+.status-line {{ padding: 0 1; margin-bottom: 1; }}
 .status-pink {{ color: {STATUS_PINK}; text-style: italic; }}
 .status-warn {{ color: {WARN_AMBER}; }}
 .status-ok {{ color: {OK_GREEN}; }}
@@ -233,10 +238,10 @@ ConversationItem.--highlight .row-title {{ text-style: bold; }}
     color: {FOREGROUND};
 }}
 #user-input:focus {{ border: none; }}
-#user-input.command-mode {{ color: {ORANGE}; }}
+#user-input.command-mode {{ color: {COMMAND_BLUE}; }}
 #footer {{
     height: 1;
-    color: {FAINT};
+    color: {COMMAND_BLUE};
     text-style: italic;
 }}
 #footer.status {{ color: {STATUS_PINK}; }}
