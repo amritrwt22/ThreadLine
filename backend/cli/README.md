@@ -1,135 +1,126 @@
-# ThreadLine CLI Architecture
+# ThreadLine CLI
 
-Welcome to the **ThreadLine CLI**, a modern, full-screen terminal user interface (TUI) inspired by AI developer tools like Claude Code, styled with an **Aizen Purple** aesthetic.
+A full-screen terminal UI for ThreadLine, built with
+[Textual](https://textual.textualize.io/) + Rich. The look follows
+the approved mockup: near-black frame, neon-pink accents, cyan-eyed
+cat logo, dashed input line, and a hint footer that changes per
+screen.
 
----
+## Run it
 
-## **Architectural Diagram**
+From the repository root (virtualenv active):
+
+```bash
+pip install rich==13.9.4 textual==0.85.0
+python -m backend.cli
+```
+
+No `.env`, database or API key is needed right now — see
+[Stub phase](#stub-phase-current-state) below.
+
+## The four screens
+
+One persistent frame (header, input, footer); only the body swaps.
+
+| Screen | How you get there | What happens |
+|---|---|---|
+| **Welcome** | Launch | "Welcome to ThreadLine". Type a message to start, or `/list`, `/new`, `/quit`. |
+| **Conversation selector** | `/list` | Conversations, most recent first, with relative times (`2h ago`). `↑`/`↓` to move, `Enter` to open, `Esc` to go back. |
+| **New conversation** | `/new` | Type a title, `Enter` creates it and drops you into its chat, `Esc` cancels. |
+| **Active chat** | Pick/create/type | `You` / `ThreadLine` transcript; the input placeholder shows the conversation title. `/list` switches, `/new` starts another, `/quit` exits. |
+
+Notes:
+
+- Typing a message on the welcome screen creates a conversation
+  titled from that message, then sends it.
+- While typing a slash-command the input text turns pink
+  (command mode), like Claude Code.
+- Errors (unknown command, missing conversation) show in the footer
+  in pink instead of crashing or shifting the layout.
+- `Ctrl+C` hints at `/quit` rather than killing the TUI.
+
+## Architecture
 
 ```text
  [ User in Terminal ]
-        │
-        │ (Types command or message)
+        │  types a message or /command
         ▼
-┌─────────────────────────────────────────────────────────────┐
-│ backend/cli/main.py                                         │
-│  - Application entry point                                  │
-│  - Instantiates & runs ThreadLineApp                        │
-└──────────────────────────────┬──────────────────────────────┘
-                               │
-                               ▼
-┌─────────────────────────────────────────────────────────────┐
-│ backend/cli/app.py (Textual TUI Root Application)           │
-│  - Composes full screen layout                              │
-│  - Routes user events & dispatches commands                 │
-│                                                             │
-│         Uses UI Components             Applies Styles       │
-│              │                               │              │
-│              ▼                               ▼              │
-│     ┌──────────────────┐           ┌──────────────────┐     │
-│     │ widgets.py       │           │ styles.py        │     │
-│     │  - ChatInput     │           │  - AIZEN_PURPLE  │     │
-│     │  - Custom Widgets│           │  - CLI_THEME     │     │
-│     └──────────────────┘           └──────────────────┘     │
-│                                                             │
-│    ├── If Command Submitted:                                │
-│    │     - Calls discrete functions in commands.py          │
-│    │     - Updates active conversation state                  │
-│    │                                                        │
-│    └── If Chat Message Submitted:                           │
-│          - Delegates to Chat Service / LLM                  │
-└──────┬──────────────────────────────────────────────────────┘
-       │
-       │ (Imports & Calls discrete command functions)
-       ▼
-┌─────────────────────────────────────────────────────────────┐
-│ backend/cli/commands.py (Command Controllers)               │
-│  - cmd_list_conversations()                                 │
-│  - cmd_create_conversation()                                │
-│  - cmd_select_conversation()                                │
-└──────┬──────────────────────────────────────────────────────┘
-       │
-       │ (Acquires connection & calls repository functions)
-       ▼
-┌─────────────────────────────────────────────────────────────┐
-│ backend/db/repositories/conversation_repository.py          │
-│  - list_conversations(), create_conversation(), get_conv()  │
-└─────────────────────────────────────────────────────────────┘
+ backend/cli/main.py        entry point: create app, run it
+        │
+        ▼
+ backend/cli/app.py         screens, state, input routing
+        │                   (welcome / list / new / chat)
+        ├── widgets.py      ThreadLineHeader, ConversationItem, ChatInput
+        ├── styles.py       palette, Rich theme, Textual CSS
+        │
+        ▼  cmd_* calls only
+ backend/cli/commands.py    data controllers + stub store
+        │
+        ▼  (future wiring)
+ backend/services/…         conversation_service, chat_service
+ backend/db/repositories/…  PostgreSQL via psycopg
+ backend/llm/…              Gemini client
 ```
 
----
+### Module responsibilities
 
-## **Module Breakdown & Responsibilities**
+| File | Role | Depends on |
+|---|---|---|
+| `main.py` | Thin launcher; logging to a temp file so it never corrupts the TUI | `app.py` |
+| `__main__.py` | Makes `python -m backend.cli` work | `main.py` |
+| `app.py` | Screen orchestration: layout, mode state, input dispatch, transcript rendering | `commands.py`, `widgets.py`, `styles.py` |
+| `widgets.py` | Reusable widgets + pure formatting helpers (relative time, model name, path) | `styles.py` |
+| `styles.py` | The look: palette constants, Rich `CLI_THEME`, Textual `APP_CSS`. Pure data, no logic | — |
+| `commands.py` | UI-agnostic data controllers (`cmd_list_conversations`, `cmd_create_conversation`, `cmd_select_conversation`, `cmd_fetch_history`, `cmd_send_message`) | — (stub phase) |
 
-### **1. `main.py` (Bootstrap Launcher)**
-- **Role**: Thin entry point script.
-- **Responsibilities**: 
-  - Imports `ThreadLineApp`.
-  - Sets up global exception handling and graceful shutdown on `KeyboardInterrupt` (`Ctrl+C`).
-  - Boots the Textual application event loop.
+Rules the code follows:
 
-### **2. `app.py` (TUI Root Application)**
-- **Role**: Textual Application controller.
-- **Responsibilities**:
-  - Manages the full-screen layout (`Header`, scrollable `RichLog`, footer input).
-  - Handles key bindings and input submissions (`on_input_submitted`).
-  - Delegates slash-commands (`/list`, `/new`, `/select`) directly to discrete controller functions in `commands.py`.
-  - Manages active conversation session state (`self.current_conversation_id`).
+- **app.py never touches data directly.** It calls `commands.cmd_*`
+  and renders the result. Each controller returns
+  `(status_message, payload)`.
+- **widgets.py never fetches data.** Widgets receive plain dicts and
+  strings; the active conversation and current screen live in app.py.
+- **styles.py is the only place colours exist.** Restyle = edit one file.
+- **Every file** opens with a docstring covering purpose,
+  responsibilities and relations to other files; every function has
+  an intent / IN / OUT / IMPORTANT docstring.
 
-### **3. `widgets.py` (Reusable TUI Components)**
-- **Role**: Encapsulated Textual widget definitions.
-- **Responsibilities**:
-  - Defines interactive components like `ChatInput` with reactive borders that dynamically shift color based on command vs. chat mode.
+## Stub phase (current state)
 
-### **4. `styles.py` (Design System)**
-- **Role**: Centralized styling constants and color themes.
-- **Responsibilities**:
-  - Defines the **Aizen Purple** palette (`#9B30FF`).
-  - Provides Rich `Theme` objects and border formatting constants to ensure consistent visual branding across `app.py` and `widgets.py`.
+The chat and summarization services are not finished yet, so the CLI
+is deliberately **not wired to them**:
 
-### **5. `commands.py` (Command Controllers & Data Providers)**
-- **Role**: Pure business logic and database operation bridge.
-- **Responsibilities**:
-  - Exposes discrete functions for each command (`cmd_list_conversations`, `cmd_create_conversation`, `cmd_select_conversation`).
-  - Acquires database connections from the shared connection pool.
-  - Manages short transaction boundaries (`conn.transaction()`) for writes.
-  - Contains **zero UI code**, ensuring complete decoupling from Textual/Rich.
+- `commands.py` works against `StubConversationStore`, an in-memory
+  store seeded with the mockup's sample conversations (timestamps
+  relative to launch, so `/list` shows `2h ago`, `1d ago`, …).
+- Sending a message appends your message plus **one fixed stub
+  reply** (`STUB_REPLY` in `commands.py`) — not an echo.
+- No database pool is opened and no Gemini client is created, so the
+  TUI starts anywhere. State resets on restart; that is expected.
 
+The stub is shaped to make wiring a swap, not a rewrite:
 
+- Conversation/message dicts use the **same keys** as the real
+  repository rows (`id`, `title`, `created_at`, `updated_at`,
+  `latest_turn_id`; `role`, `content`, `status`, `turn_id`, …).
+- Each `cmd_*` function maps to its future counterpart:
 
+  | Stub controller | Future implementation |
+  |---|---|
+  | `cmd_list_conversations` | `conversation_service.list_conversations(pool)` |
+  | `cmd_create_conversation` | `conversation_service.create_conversation(pool, title)` |
+  | `cmd_select_conversation` | `conversation_service.get_conversation(pool, id)` |
+  | `cmd_fetch_history` | `message_repository.get_conversation_messages(conn, id)` |
+  | `cmd_send_message` | `chat_service.start_chat_turn(pool, id, expected_turn, text, llm, on_chunk)` — streamed rendering in app.py |
 
+- In the wiring phase, `main.py` will create `Settings`, the
+  PostgreSQL pool and the Gemini client, inject them into the
+  commands layer, and close them after `app.run()` returns.
 
+## Dependency order (bottom-up)
 
-### __The UX Walk-through__
-
-#### __1. Main Chat Mode (The Default Screen)__
-
-- __Visuals__: You see your `RichLog` (chat history) and the `ChatInput` at the bottom.
-- __Input__: You type `/list` or `/new`.
-- __Logic__: `app.py` catches the input and dispatches to `commands.py`.
-
-#### __2. The `/list` Selection Flow__
-
-- __Step A__: You type `/list`.
-- __Step B__: `app.py` hides the Chat Log and displays a simple list of conversations directly on the screen.
-- __Step C__: You use your __Arrow Keys__ to move up and down through the list. (No mouse needed).
-- __Step D__: You press __Enter__.
-- __Step E__: The app instantly closes the list, clears the screen, re-renders the Chat Log with the history of the conversation you just picked, and updates the prompt to `[Conversation Name] >`.
-
-#### __3. The `/new` Flow__
-
-- __Step A__: You type `/new`.
-- __Step B__: The prompt prefix changes to `[Enter New Title] >`.
-- __Step C__: You type the name (e.g., "Fix database bug") and press __Enter__.
-- __Step D__: The app creates the record via `commands.py`, switches your context to that new ID, and puts you immediately into the chat.
-
-
-
-Dependency Order (Bottom-Up Implementation)
-Order	Module	Depends On	Why?
-1	backend/db/repositories/...	(Base)	These are the foundation for database logic.
-2	backend/cli/styles.py	(None)	Pure data/constants; no imports from other modules.
-3	backend/cli/widgets.py	styles.py	Requires theme constants for styling components.
-4	backend/cli/commands.py	db/repositories	Requires repository logic to fetch/write data.
-5	backend/cli/app.py	commands.py, styles.py, widgets.py	Orchestrates the UI using widgets, styles, and command controllers.
-6	backend/cli/main.py	app.py	The launcher; just boots the App class.
+1. `styles.py` — no project imports.
+2. `widgets.py` — needs `styles.py`.
+3. `commands.py` — standalone in stub phase; services/repositories later.
+4. `app.py` — orchestrates widgets, styles and commands.
+5. `main.py` / `__main__.py` — launchers.
