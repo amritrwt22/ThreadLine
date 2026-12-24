@@ -1,10 +1,11 @@
 # ThreadLine CLI
 
 A full-screen terminal UI for ThreadLine, built with
-[Textual](https://textual.textualize.io/) + Rich. The look follows
-the approved mockup: near-black frame, neon-pink accents, cyan-eyed
-cat logo, dashed input line, and a hint footer that changes per
-screen.
+[Textual](https://textual.textualize.io/) + Rich. The look is the
+final sleek design: neutral-dark frame, white headings, muted grey
+text, orange only in tiny spots, and a hollow-mask logo (click it:
+stripes rest at level 2; click spreads them further, eyes shine
+orange, blink, back to level 2; it also blinks when idle).
 
 ## Run it
 
@@ -20,23 +21,23 @@ No `.env`, database or API key is needed right now — see
 
 ## The four screens
 
-One persistent frame (header, input, footer); only the body swaps.
+One persistent frame and header (mask, name, model — never
+changes); only the body swaps.
 
 | Screen | How you get there | What happens |
 |---|---|---|
-| **Welcome** | Launch | "Welcome to ThreadLine". Type a message to start, or `/list`, `/new`, `/quit`. |
-| **Conversation selector** | `/list` | Conversations, most recent first, with relative times (`2h ago`). `↑`/`↓` to move, `Enter` to open, `Esc` to go back. |
-| **New conversation** | `/new` | Type a title, `Enter` creates it and drops you into its chat, `Esc` cancels. |
-| **Active chat** | Pick/create/type | `You` / `ThreadLine` transcript; the input placeholder shows the conversation title. `/list` switches, `/new` starts another, `/quit` exits. |
+| **Landing** | Launch, `/home` | "Welcome back" + title box. `Enter` creates the conversation and starts its chat. **No bottom input, no chat without a conversation.** Fully keyboard-operable: `↓` from the title box selects recent rows / "View all", `↑`/`↓` move, `Enter` opens, `Esc` back to the title box (mouse click also works). Empty title is rejected. |
+| **Conversation list** | View-all, `/list` | Conversations, most recent first, relative times (`2h ago`). `↑`/`↓` to move, `Enter` to open, `Esc` to go back. |
+| **New conversation** | `/new` in chat | Title box; `Enter` creates and enters its chat, `Esc` cancels. |
+| **Active chat** | Create/pick | Claude style: title in the header meta line, user messages on a full-width grey band (`>`), AI replies plain white, pink italic `::` status, amber warnings, green `✓` success. Bottom input between hairlines; `/home` landing, `/new` new chat, `/list` switch, `/quit` exit. Input locks while a reply is generating. |
 
 Notes:
 
-- Typing a message on the welcome screen creates a conversation
-  titled from that message, then sends it.
-- While typing a slash-command the input text turns pink
+- Plain messages never create a conversation implicitly.
+- While typing a slash-command the input text turns orange
   (command mode), like Claude Code.
-- Errors (unknown command, missing conversation) show in the footer
-  in pink instead of crashing or shifting the layout.
+- Errors (unknown command, missing conversation, empty title)
+  show as a hint instead of crashing or shifting the layout.
 - `Ctrl+C` hints at `/quit` rather than killing the TUI.
 
 ## Architecture
@@ -49,8 +50,9 @@ Notes:
         │
         ▼
  backend/cli/app.py         screens, state, input routing
-        │                   (welcome / list / new / chat)
-        ├── widgets.py      ThreadLineHeader, ConversationItem, ChatInput
+        │                   (landing / list / new / chat)
+        ├── widgets.py      MaskLogo, ThreadLineHeader, RecentRow,
+        │                   ConversationItem, MessageBlock, ChatInput
         ├── styles.py       palette, Rich theme, Textual CSS
         │
         ▼  cmd_* calls only
