@@ -7,40 +7,50 @@ PURPOSE
     input goes) instead of widget construction details.
 
 RESPONSIBILITIES
-    - ThreadLineHeader: the persistent top row — neon cat logo,
-      "ThreadLine", current directory, and the model name.
-    - ConversationItem: one row of the /list selector (marker,
-      title, relative time), carrying its conversation dict.
-    - ChatInput: the message/command input; turns pink while the
-      user is typing a slash-command, like Claude Code.
-    - Small pure formatting helpers used by the widgets:
-      format_relative_time, format_model_name, format_path.
+    - MaskLogo: the hollow-mask logo (block-pixel art, exact
+      24x16 picture grid). Stripes rest at level 2; clicking plays
+      the locked animation — stripes spread further, eyes shine
+      orange, blink, back to level 2 — and it blinks when idle.
+    - ThreadLineHeader: persistent top area — mask, "ThreadLine",
+      model + directory. Never changes across screens.
+    - RecentRow: one clickable recent conversation on the landing
+      page.
+    - ConversationItem: one row of the /list selector.
+    - MessageBlock: one chat message, Claude style (user on a
+      grey band with ">", AI plain white).
+    - StatusLine: "::" pink status/error, amber warning, green
+      success — Claude Code's colour roles.
+    - ChatInput: message/command input; turns orange while typing
+      a slash-command.
+    - Pure formatting helpers: format_relative_time,
+      format_model_name, format_path, truncate_title.
 
 RELATION TO OTHER FILES
     - styles.py supplies every colour used here.
-    - app.py composes these widgets into the four screens and
-      handles their events (input submitted, list selected).
+    - app.py composes these widgets and handles their events.
     - commands.py is never imported here: widgets receive plain
       dicts/strings, they do not fetch data themselves.
 
 IMPORTANT
     - Widgets render and report; they hold no application state.
-      The active conversation, current screen etc. live in app.py.
+      The active conversation and current screen live in app.py.
+      (MaskLogo's animation frame is purely visual state.)
 """
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
+from textual.message import Message
 from textual.widgets import Input, ListItem, Static
 
-from backend.cli.styles import CYAN, PINK
-
+from backend.cli.styles import ORANGE
 
 # -----------------------------------------------------------------------------
 # FORMATTING HELPERS (pure functions, no widget state)
@@ -51,12 +61,11 @@ def format_relative_time(
     now: datetime | None = None,
 ) -> str:
     """
-    Format a timestamp the way the /list screen shows it.
+    Format a timestamp the way the list screens show it.
 
     IN
         moment: when the conversation was last active.
         now: reference time; defaults to the current UTC time.
-             Passed explicitly in tests for deterministic output.
 
     OUT
         "just now", "5m ago", "2h ago", "1d ago", "1w ago", ...
@@ -90,11 +99,10 @@ def format_model_name(model_id: str) -> str:
     Turn a model id into the header's display name.
 
     IN
-        model_id: e.g. "gemini-3.1-flash-lite" (Settings.GEMINI_MODEL).
+        model_id: e.g. "gemini-3.1-flash-lite".
 
     OUT
-        "Gemini 3.1 Flash-Lite" — version numbers kept as-is, the
-        trailing "lite" hyphenated onto the previous word.
+        "Gemini 3.1 Flash-Lite".
     """
     parts: list[str] = []
     for part in model_id.split("-"):
@@ -115,8 +123,7 @@ def format_path(path: Path) -> str:
         path: directory the CLI was launched from.
 
     OUT
-        "~/projects/threadline" style string, or the full path when
-        it is not under the home directory.
+        "~/projects/threadline" style string.
     """
     try:
         return "~/" + str(path.resolve().relative_to(Path.home()))
@@ -124,22 +131,160 @@ def format_path(path: Path) -> str:
         return str(path)
 
 
-def cat_logo() -> Text:
+def truncate_title(title: str, limit: int = 48) -> str:
     """
-    The two-line neon cat shown at the left of the header.
+    Truncate a conversation title for headings and rows.
+
+    IN
+        title: full conversation title.
+        limit: maximum characters to show.
 
     OUT
-        Rich Text: pink outline/ears, cyan eyes. A terminal cannot
-        render the mockup's image logo, so this is its text form.
+        Title unchanged, or cut with a trailing ellipsis.
     """
-    logo = Text()
-    logo.append(" /\\_/\\\n", style=f"bold {PINK}")
-    logo.append("(", style=f"bold {PINK}")
-    logo.append(" o", style=f"bold {CYAN}")
-    logo.append(".", style=f"bold {PINK}")
-    logo.append("o ", style=f"bold {CYAN}")
-    logo.append(")", style=f"bold {PINK}")
-    return logo
+    if len(title) <= limit:
+        return title
+    return title[: limit - 1].rstrip() + "…"
+
+
+# -----------------------------------------------------------------------------
+# HOLLOW-MASK LOGO (locked design + click animation)
+# -----------------------------------------------------------------------------
+# The mask is the exact 24x16 pixel grid from the approved picture,
+# rendered with half-block characters ("▀" = top pixel foreground,
+# bottom pixel background), so it occupies 24 columns x 8 rows of
+# terminal cells — exactly what the header reserves. Stripes rest
+# at level 2 (locked); animation redraws the grid with greater
+# stripe reach / eye colour / blink, one frame per timer tick.
+
+_MASK_W = 24
+_MASK_H = 16
+_MASK_REST_LEVEL = 2
+_MASK_WHITE = "#f5f5f5"
+_MASK_DARK = "#191919"
+# Eye shine ramp: dark -> bright orange -> back (locked: orange,
+# same family as the stripes).
+_EYE_RAMP = ["#191919", "#78461a", "#c86e1e", "#ffa032", "#ffbe5a"]
+
+
+def mask_text(
+    stripe_level: int = _MASK_REST_LEVEL,
+    eye_colour: str = _MASK_DARK,
+    blink: bool = False,
+) -> Text:
+    """
+    Render one frame of the hollow mask as Rich Text.
+
+    IN
+        stripe_level: resting level is 2 (locked); higher spreads
+                      the orange stripes further across the mask
+                      (click animation), then settles back to 2.
+        eye_colour: current eye colour from the shine ramp.
+        blink: True draws closed-eye lines instead of eye dots.
+
+    OUT
+        8 lines of half-block characters, 24 cells wide.
+    """
+
+    def pixel(x: int, y: int) -> str | None:
+        """Colour of mask pixel (x, y), or None outside the mask."""
+        # Ellipse body (same geometry as the approved picture).
+        if ((x - 11.5) / 7.5) ** 2 + ((y - 7.5) / 7.5) ** 2 > 1:
+            return None
+        colour = _MASK_WHITE
+        # Eyes (or blink lines).
+        for eye_x in (8, 15):
+            if blink:
+                if y == 6 and abs(x - eye_x) <= 2:
+                    colour = _MASK_DARK
+            elif math.hypot(x - eye_x, (y - 6) * 1.35) <= 1.9:
+                colour = eye_colour
+        # Teeth: dark vertical stripes along the bottom.
+        if y >= 11 and x in (7, 9, 11, 13, 15):
+            colour = _MASK_DARK
+        # Orange stripes from the top-left; reach grows with level.
+        if x <= 4 + stripe_level * 3 and y <= 4 + stripe_level:
+            if (x + y) % 3 == 0:
+                colour = ORANGE
+        return colour
+
+    lines: list[Text] = []
+    for row in range(0, _MASK_H, 2):
+        line = Text()
+        for x in range(_MASK_W):
+            top, bottom = pixel(x, row), pixel(x, row + 1)
+            if top and bottom:
+                line.append("▀", style=f"{top} on {bottom}")
+            elif top:
+                line.append("▀", style=top)
+            elif bottom:
+                line.append("▄", style=bottom)
+            else:
+                line.append(" ")
+        lines.append(line)
+    return Text("\n").join(lines)
+
+
+class MaskLogo(Static):
+    """
+    Clickable hollow-mask logo with the locked animation.
+
+    Behaviour (locked design, do not change casually):
+        - Rest: stripes at level 2.
+        - Click: stripes spread further, eyes shine orange,
+          blink, then settle back to level 2.
+        - Idle: an occasional single blink.
+    """
+
+    # (stripe_level, eye_ramp_index, blink) per animation frame.
+    _CLICK_FRAMES = [
+        (3, 1, False),
+        (4, 2, False),
+        (5, 3, False),
+        (5, 4, True),
+        (5, 3, False),
+        (4, 2, False),
+        (3, 1, True),
+        (_MASK_REST_LEVEL, 0, False),
+    ]
+
+    def __init__(self, **kwargs: Any) -> None:
+        """Start at rest; animation state is visual only."""
+        super().__init__(mask_text(), id="mask-logo", **kwargs)
+        self._frame = 0
+        self._animating = False
+
+    def on_mount(self) -> None:
+        """Start the idle-blink timer (every ~4 seconds)."""
+        self.set_interval(4.0, self._idle_blink)
+
+    def on_click(self) -> None:
+        """Play the click animation (ignored while already playing)."""
+        if self._animating:
+            return
+        self._animating = True
+        self._frame = 0
+        self.set_interval(0.09, self._next_frame, name="mask-click")
+
+    def _next_frame(self) -> None:
+        """Advance one click-animation frame; stop at the end."""
+        if self._frame >= len(self._CLICK_FRAMES):
+            self._animating = False
+            self.update(mask_text())
+            for timer in self._timers:
+                if timer.name == "mask-click":
+                    timer.stop()
+            return
+        level, eye, blink = self._CLICK_FRAMES[self._frame]
+        self.update(mask_text(level, _EYE_RAMP[eye], blink))
+        self._frame += 1
+
+    def _idle_blink(self) -> None:
+        """One blink, unless the click animation is running."""
+        if self._animating:
+            return
+        self.update(mask_text(blink=True))
+        self.set_timer(0.15, lambda: self.update(mask_text()))
 
 
 # -----------------------------------------------------------------------------
@@ -148,13 +293,15 @@ def cat_logo() -> Text:
 
 class ThreadLineHeader(Horizontal):
     """
-    Persistent header row shown on every screen.
+    Persistent header shown on every screen; never changes.
 
-    Layout (from the mockup):
-        [cat]  ThreadLine  |  ~/projects/threadline  |  Gemini 3.1 Flash-Lite
+    Layout:
+        [mask]  ThreadLine  v0.1.0
+                Gemini 3.1 Flash-Lite  ·  ~/threadline
 
-    The path segment flexes, which pushes the model name to the
-    right edge at any terminal width.
+    Inside a chat the meta line gains the conversation title
+    (Claude style — no separate heading band); the header itself
+    never moves or resizes.
     """
 
     def __init__(
@@ -165,7 +312,7 @@ class ThreadLineHeader(Horizontal):
     ) -> None:
         """
         IN
-            cwd: directory shown in the middle segment.
+            cwd: directory shown in the meta line.
             model_id: raw model id, formatted for display here.
         """
         super().__init__(id="header", **kwargs)
@@ -173,42 +320,135 @@ class ThreadLineHeader(Horizontal):
         self.model_id = model_id
 
     def compose(self) -> ComposeResult:
-        """Build the header segments left to right."""
-        yield Static(cat_logo(), id="logo")
-        yield Static("ThreadLine", id="app-name")
-        yield Static("  |  ", classes="header-sep")
-        yield Static(format_path(self.cwd), id="header-path")
-        yield Static("|  ", classes="header-sep")
-        yield Static(format_model_name(self.model_id), id="header-model")
+        """Mask left; name + meta stacked beside it."""
+        yield MaskLogo()
+        with Vertical(id="brand"):
+            yield Static("ThreadLine  v0.1.0", id="app-name")
+            yield Static(self._meta_text(None), id="header-meta")
+
+    def _meta_text(self, conversation_title: str | None) -> str:
+        """Meta line, with conversation title inside a chat."""
+        meta = (
+            f"{format_model_name(self.model_id)}  ·  "
+            f"{format_path(self.cwd)}"
+        )
+        if conversation_title:
+            meta += (
+                f"  ·  Conversation - "
+                f"{truncate_title(conversation_title)}"
+            )
+        return meta
+
+    def set_conversation(self, title: str | None) -> None:
+        """
+        Show/hide the active conversation in the meta line.
+
+        IN
+            title: conversation title in chat, None elsewhere.
+        """
+        self.query_one("#header-meta", Static).update(
+            self._meta_text(title)
+        )
 
 
 # -----------------------------------------------------------------------------
-# CONVERSATION SELECTOR ROW
+# LANDING RECENT ROW (clickable)
+# -----------------------------------------------------------------------------
+
+class RecentRow(Horizontal):
+    """
+    One recent conversation on the landing page; click to open.
+
+    Posts RecentRow.Opened with the conversation id; app.py owns
+    what opening means. Keyboard users use /list instead.
+    """
+
+    class Opened(Message):
+        """User clicked this recent conversation."""
+
+        def __init__(self, conversation_id: int) -> None:
+            super().__init__()
+            self.conversation_id = conversation_id
+
+    def __init__(self, conversation: dict[str, Any]) -> None:
+        """
+        IN
+            conversation: dict with id, title, updated_at.
+        """
+        super().__init__(classes="recent-row")
+        self.conversation = conversation
+
+    def compose(self) -> ComposeResult:
+        """Marker, title left (flexible), relative time right."""
+        yield Static(" ", classes="recent-marker")
+        yield Static(
+            Text(truncate_title(self.conversation["title"])),
+            classes="recent-title",
+        )
+        updated_at = self.conversation.get("updated_at")
+        label = (
+            format_relative_time(updated_at)
+            if isinstance(updated_at, datetime)
+            else ""
+        )
+        yield Static(label, classes="recent-time")
+
+    def on_click(self) -> None:
+        """Tell app.py this conversation was picked."""
+        self.post_message(self.Opened(self.conversation["id"]))
+
+    def set_selected(self, selected: bool) -> None:
+        """
+        Keyboard selection: grey band + ">" marker (Claude style).
+
+        IN
+            selected: True when landing keyboard focus is here.
+        """
+        self.set_class(selected, "selected")
+        self.query_one(".recent-marker", Static).update(
+            ">" if selected else " "
+        )
+
+
+class ViewAllLink(Static):
+    """
+    "View all conversations →" link on the landing page.
+
+    Posts ViewAllLink.Pressed; app.py opens the full list.
+    """
+
+    class Pressed(Message):
+        """User clicked view-all."""
+
+    def __init__(self) -> None:
+        super().__init__("View all conversations  →", id="view-all")
+
+    def on_click(self) -> None:
+        """Tell app.py to open the full conversation list."""
+        self.post_message(self.Pressed())
+
+
+# -----------------------------------------------------------------------------
+# CONVERSATION SELECTOR ROW (/list)
 # -----------------------------------------------------------------------------
 
 class ConversationItem(ListItem):
     """
     One row of the /list conversation selector.
 
-    Layout (from the mockup):
-        > Fix database bug                              2h ago
+    Layout:
+        › Fix database bug                              2h ago
           ThreadLine Features                           1d ago
 
-    The ">" marker and pink band mark the highlighted row; app.py
-    updates markers when the highlight moves, and styles.py paints
-    the band via the .--highlight class Textual adds automatically.
-
-    IMPORTANT
-        - The full conversation dict rides on the widget, so when
-          Enter is pressed app.py reads the id straight off the
-          selected row instead of tracking row indexes separately.
+    The "›" marker + grey band mark the highlighted row. The full
+    conversation dict rides on the widget so app.py reads the id
+    straight off the selected row.
     """
 
     def __init__(self, conversation: dict[str, Any]) -> None:
         """
         IN
-            conversation: dict with at least id, title, updated_at
-                          (the shape commands.py returns).
+            conversation: dict with id, title, updated_at.
         """
         super().__init__()
         self.conversation = conversation
@@ -221,8 +461,10 @@ class ConversationItem(ListItem):
     def compose(self) -> ComposeResult:
         """Marker, flexible title, right-aligned relative time."""
         yield Static(" ", classes="row-marker")
-        # Text() (not markup) so titles containing [ ] render safely.
-        yield Static(Text(self.conversation["title"]), classes="row-title")
+        yield Static(
+            Text(truncate_title(self.conversation["title"])),
+            classes="row-title",
+        )
         updated_at = self.conversation.get("updated_at")
         label = (
             format_relative_time(updated_at)
@@ -233,13 +475,68 @@ class ConversationItem(ListItem):
 
     def set_marker(self, highlighted: bool) -> None:
         """
-        Show or hide the ">" marker on this row.
+        Show or hide the "›" marker on this row.
 
         IN
             highlighted: True when this is the selected row.
         """
         self.query_one(".row-marker", Static).update(
-            ">" if highlighted else " "
+            "›" if highlighted else " "
+        )
+
+
+# -----------------------------------------------------------------------------
+# CHAT MESSAGE BLOCK
+# -----------------------------------------------------------------------------
+
+class MessageBlock(Vertical):
+    """
+    One chat message, Claude style.
+
+    User: full-width grey band, "> " prefix, no label.
+    AI: plain white text, no band, no label.
+    """
+
+    def __init__(self, role: str, content: str) -> None:
+        """
+        IN
+            role: "user" or "assistant".
+            content: message text, rendered literally via Text()
+                     so markup in user/model text can never break
+                     or restyle the transcript.
+        """
+        is_user = role == "user"
+        super().__init__(
+            classes="msg-user" if is_user else "msg-ai"
+        )
+        self._content = f">  {content}" if is_user else content
+
+    def compose(self) -> ComposeResult:
+        """The message body only — bands/prefix carry the role."""
+        yield Static(Text(self._content), classes="msg-body")
+
+
+class StatusLine(Static):
+    """
+    One status line in the transcript, Claude colour roles.
+
+    Kinds:
+        "pink" — "::" italic status/error/interrupted.
+        "warn" — amber warning.
+        "ok"   — green success with a check mark.
+    """
+
+    _PREFIX = {"pink": ":: ", "warn": "⚠ ", "ok": "✓ "}
+
+    def __init__(self, kind: str, message: str) -> None:
+        """
+        IN
+            kind: "pink", "warn" or "ok".
+            message: text after the prefix.
+        """
+        super().__init__(
+            Text(self._PREFIX[kind] + message),
+            classes=f"status-line status-{kind}",
         )
 
 
@@ -249,17 +546,12 @@ class ConversationItem(ListItem):
 
 class ChatInput(Input):
     """
-    The single input line used by every screen.
+    The bottom input line (chat screen only).
 
-    Behaviour:
-        - Plain text is a chat message (or a title on /new screen).
-        - Text starting with "/" is a command; while typing one, the
-          text turns pink ("command mode") as a visual cue, the same
-          idea as Claude Code's slash-command highlighting.
-
-    IMPORTANT
-        - This widget only styles itself. Deciding what a submitted
-          command or message means is app.py's job.
+    Text starting with "/" is a command; while typing one, the
+    text turns orange ("command mode") as a visual cue. This
+    widget only styles itself — app.py decides what a submitted
+    command or message means.
     """
 
     def on_input_changed(self, event: Input.Changed) -> None:
