@@ -1,118 +1,371 @@
 """
-backend/cli/commands.py — CLI Command Controllers and Data Providers.
+backend/cli/commands.py — Command controllers for the ThreadLine CLI.
 
-This module acts as the centralized controller layer for the ThreadLine CLI.
-It bridges the gap between the TUI (app.py) and the database persistence layer
-(repositories).
+PURPOSE
+    This module is the data layer behind the TUI. app.py never talks
+    to a database, a service or the LLM directly; it calls the cmd_*
+    functions here and renders what they return. That keeps the UI a
+    thin adapter: when the real services are ready, only this file
+    changes and the screens stay exactly as they are.
+
+CURRENT STATE: STUB IMPLEMENTATION
+    The chat and summarization services are not finished yet, so for
+    now every cmd_* function works against StubConversationStore, an
+    in-memory store seeded with sample conversations. Nothing here
+    opens a database connection or calls Gemini, which means the TUI
+    runs standalone with no .env, no Postgres and no API key.
+
+    Sending a message appends the user message and ONE FIXED stub
+    reply (STUB_REPLY). It is deliberately not an echo, so the chat
+    screen shows the real You / ThreadLine turn shape.
+
+DATA SHAPES (mirroring the real backend on purpose)
+    Conversation dicts use the same keys the repositories return:
+        id, title, created_at, updated_at, latest_turn_id
+    Message dicts use the same keys as message_repository rows:
+        id, conversation_id, turn_id, role, content, status,
+        created_at
+    Because the shapes already match, the future wiring is a swap of
+    function bodies, not a rewrite of app.py:
+
+        cmd_list_conversations  -> conversation_service.list_conversations
+        cmd_create_conversation -> conversation_service.create_conversation
+        cmd_select_conversation -> conversation_service.get_conversation
+        cmd_fetch_history       -> message_repository.get_conversation_messages
+        cmd_send_message        -> chat_service.start_chat_turn
+                                   (pool + Gemini client injected there)
 
 RESPONSIBILITIES
-    - cmd_list_conversations(): Fetch recent active conversations from the DB.
-    - cmd_create_conversation(): Atomically create new chat threads.
-    - cmd_select_conversation(): Validate and retrieve specific thread metadata.
-    - cmd_fetch_history(): Fetch message history for a chosen thread.
+    - StubConversationStore: in-memory conversations + messages.
+    - cmd_list_conversations(): conversations, most recent first.
+    - cmd_create_conversation(): create + return a new conversation.
+    - cmd_select_conversation(): look one conversation up by id.
+    - cmd_fetch_history(): messages of one conversation, in order.
+    - cmd_send_message(): append a user turn + the fixed stub reply.
 
 ARCHITECTURAL BOUNDARY
-    - UI-Agnostic: This file contains NO Textual, Rich, or UI code. It is 
-      strictly a data provider.
-    - Transaction Ownership: Acquires database connections from the pool 
-      and manages transaction boundaries for all write operations.
+    - UI-agnostic: no Textual or Rich imports in this file.
+    - Every cmd_* returns (status_message, payload), the same
+      convention the previous version of this file used, so app.py
+      can show the message in the footer when something goes wrong.
 """
 
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 from typing import Any
-from psycopg_pool import ConnectionPool
-from backend.db.repositories.conversation_repository import (
-    list_conversations,
-    create_conversation,
-    get_conversation,
+
+# The one fixed reply every stub turn returns. Replaced by the real
+# streamed Gemini response when chat_service is wired in.
+STUB_REPLY = (
+    "This is a stub reply — the chat service is not wired up yet. "
+    "The TUI, commands and conversation flow are working."
 )
-from backend.db.repositories.message_repository import get_conversation_messages
 
 
-def cmd_list_conversations(pool: ConnectionPool) -> tuple[str, list[dict]]:
+# -----------------------------------------------------------------------------
+# STUB STORE
+# -----------------------------------------------------------------------------
+
+class StubConversationStore:
     """
-    Retrieve the 10 most recent active conversations.
+    In-memory stand-in for PostgreSQL + the service layer.
+
+    INTENT
+        Hold conversations and their messages for the lifetime of
+        the process, shaped exactly like the real database rows, so
+        the TUI can be built and judged on its own.
+
+    IMPORTANT
+        - Seeded with the sample conversations from the mockup, with
+          timestamps relative to "now" so /list shows 2h ago, 1d ago
+          and so on, exactly like the photo.
+        - State is per-process: restarting the CLI resets it. That is
+          expected until the real wiring lands.
+        - IDs and turn IDs are simple counters, mirroring the SERIAL
+          columns in backend/db/schema.sql.
+    """
+
+    def __init__(self, seed: bool = True) -> None:
+        """
+        IN
+            seed: bool — load the mockup's sample conversations.
+                  Tests pass False to start from an empty store.
+        """
+        self._conversations: dict[int, dict[str, Any]] = {}
+        self._messages: dict[int, list[dict[str, Any]]] = {}
+        self._next_conversation_id = 1
+        self._next_message_id = 1
+        self._next_turn_id = 1
+        if seed:
+            self._seed()
+
+    # -- Seeding -----------------------------------------------------------
+
+    def _seed(self) -> None:
+        """
+        Load sample data matching the mockup's /list screen.
+
+        IMPORTANT
+            - Only "Fix database bug" carries a message history (the
+              RAG exchange from the mockup's active-chat screen);
+              the rest start empty, like freshly created threads.
+        """
+        now = datetime.now(timezone.utc)
+        samples = [
+            ("Fix database bug", timedelta(hours=2)),
+            ("ThreadLine Features", timedelta(days=1)),
+            ("LLM Evaluation Plan", timedelta(days=2)),
+            ("Project Ideas", timedelta(days=3)),
+            ("Learning LangChain", timedelta(days=5)),
+            ("Random Thoughts", timedelta(weeks=1)),
+        ]
+        for title, age in samples:
+            conversation = self._insert_conversation(
+                title=title, created_at=now - age, updated_at=now - age
+            )
+            if title == "Fix database bug":
+                self._append_turn(
+                    conversation,
+                    user_content="what's the best approach for RAG?",
+                    assistant_content=(
+                        "A solid RAG approach typically involves:\n"
+                        "1.  Good chunking strategy\n"
+                        "2.  High-quality embeddings\n"
+                        "3.  Efficient retrieval (e.g. vector DB)\n"
+                        "4.  Augmented generation with relevant context\n"
+                        "\n"
+                        "Let me know if you want a deeper dive into any of these!"
+                    ),
+                    at=now - age,
+                )
+
+    # -- Internal row builders ---------------------------------------------
+    # These two helpers are the only places rows are created, so the
+    # dict shapes stay consistent everywhere (and match the schema).
+
+    def _insert_conversation(
+        self,
+        title: str,
+        created_at: datetime,
+        updated_at: datetime,
+    ) -> dict[str, Any]:
+        """Create one conversation row and return it."""
+        conversation = {
+            "id": self._next_conversation_id,
+            "title": title,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "latest_turn_id": None,
+        }
+        self._next_conversation_id += 1
+        self._conversations[conversation["id"]] = conversation
+        self._messages[conversation["id"]] = []
+        return conversation
+
+    def _append_turn(
+        self,
+        conversation: dict[str, Any],
+        user_content: str,
+        assistant_content: str,
+        at: datetime,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """
+        Append one user+assistant turn to a conversation.
+
+        IMPORTANT
+            - Both messages share one turn_id, mirroring the real
+              schema where a logical turn is two rows, one per role.
+            - updated_at moves to the turn time so /list ordering
+              (most recent first) behaves like the real sidebar.
+        """
+        turn_id = self._next_turn_id
+        self._next_turn_id += 1
+        messages = []
+        for role, content in (
+            ("user", user_content),
+            ("assistant", assistant_content),
+        ):
+            message = {
+                "id": self._next_message_id,
+                "conversation_id": conversation["id"],
+                "turn_id": turn_id,
+                "role": role,
+                "content": content,
+                "status": "completed",
+                "created_at": at,
+            }
+            self._next_message_id += 1
+            self._messages[conversation["id"]].append(message)
+            messages.append(message)
+        conversation["latest_turn_id"] = turn_id
+        conversation["updated_at"] = at
+        return messages[0], messages[1]
+
+    # -- Store operations used by the cmd_* controllers ---------------------
+
+    def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
+        """All conversations, most recently active first."""
+        ordered = sorted(
+            self._conversations.values(),
+            key=lambda c: (c["updated_at"], c["created_at"], c["id"]),
+            reverse=True,
+        )
+        # Return copies so the UI can never mutate store state.
+        return [dict(c) for c in ordered[:limit]]
+
+    def create_conversation(self, title: str) -> dict[str, Any]:
+        """Create an empty conversation with the given title."""
+        now = datetime.now(timezone.utc)
+        conversation = self._insert_conversation(title, now, now)
+        return dict(conversation)
+
+    def get_conversation(
+        self, conversation_id: int
+    ) -> dict[str, Any] | None:
+        """One conversation by id, or None if it does not exist."""
+        conversation = self._conversations.get(conversation_id)
+        return dict(conversation) if conversation else None
+
+    def fetch_history(
+        self, conversation_id: int, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """Latest `limit` messages of a conversation, oldest first."""
+        messages = self._messages.get(conversation_id, [])
+        return [dict(m) for m in messages[-limit:]]
+
+    def send_message(
+        self, conversation_id: int, user_content: str
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """
+        Append a user message plus the fixed stub reply.
+
+        OUT
+            (user_message, assistant_message), or None when the
+            conversation does not exist.
+        """
+        conversation = self._conversations.get(conversation_id)
+        if conversation is None:
+            return None
+        return self._append_turn(
+            conversation,
+            user_content=user_content,
+            assistant_content=STUB_REPLY,
+            at=datetime.now(timezone.utc),
+        )
+
+
+# -----------------------------------------------------------------------------
+# COMMAND CONTROLLERS
+# -----------------------------------------------------------------------------
+# app.py calls these and only these. Each returns (message, payload):
+# the message is shown in the footer on failure and is available for
+# logging on success; the payload is what the screen renders.
+#
+# FUTURE WIRING: keep these signatures, replace the store calls with
+# conversation_service / chat_service calls (pool and Gemini client
+# will be injected into this module at that point, not into app.py).
+
+def cmd_list_conversations(
+    store: StubConversationStore,
+) -> tuple[str, list[dict[str, Any]]]:
+    """
+    List conversations for the /list selector, most recent first.
 
     IN
-        pool: Initialized database connection pool.
+        store: the stub store (later: the connection pool).
 
     OUT
-        tuple[str, list[dict]]:
-            - A summary status message for the UI.
-            - A list of dictionary records containing conversation metadata.
-    
-    STEPS
-        1. Acquire a short-lived connection from the pool.
-        2. Call list_conversations repository method with limit=10.
-        3. If no conversations exist, return a descriptive error message.
+        (message, conversations) — conversations may be empty.
     """
-    with pool.connection() as conn:
-        conversations = list_conversations(conn, limit=10)
-    
+    conversations = store.list_conversations()
     if not conversations:
-        return "No conversations found. Use /new to start one.", []
-    
-    return "Recent Conversations retrieved successfully.", conversations
+        return "No conversations yet. Use /new to start one.", []
+    return "Recent conversations retrieved.", conversations
 
 
-def cmd_create_conversation(pool: ConnectionPool, title: str = "New Conversation") -> tuple[str, dict]:
+def cmd_create_conversation(
+    store: StubConversationStore,
+    title: str,
+) -> tuple[str, dict[str, Any]]:
     """
-    Persist a new conversation thread to the database.
+    Create a new conversation from the /new title flow.
 
     IN
-        pool: Initialized database connection pool.
-        title: The desired title for the conversation.
+        store: the stub store (later: the connection pool).
+        title: title typed by the user; already stripped/non-empty.
 
     OUT
-        tuple[str, dict]:
-            - A success message including the new ID.
-            - The newly created conversation dictionary.
-
-    TRANSACTION BOUNDARY
-        - Wrapped in conn.transaction() to ensure the insert operation 
-          is atomic and persistent.
+        (message, conversation) — the created conversation dict.
     """
-    with pool.connection() as conn:
-        with conn.transaction():
-            conv = create_conversation(conn, title=title)
-            
-    return f"Created & Joined chat '{conv['title']}' (ID: {conv['id']})", conv
+    conversation = store.create_conversation(title)
+    return f"Created '{conversation['title']}'.", conversation
 
 
-def cmd_select_conversation(pool: ConnectionPool, conversation_id: int) -> tuple[str, dict | None]:
+def cmd_select_conversation(
+    store: StubConversationStore,
+    conversation_id: int,
+) -> tuple[str, dict[str, Any] | None]:
     """
-    Verify the existence of a conversation by ID for UI selection.
+    Validate and fetch the conversation picked in /list.
 
     IN
-        pool: Initialized database connection pool.
-        conversation_id: The ID of the conversation to switch to.
+        store: the stub store (later: the connection pool).
+        conversation_id: id carried by the selected list row.
 
     OUT
-        tuple[str, dict | None]:
-            - A status message confirming success or failure.
-            - The conversation metadata dictionary if found, otherwise None.
+        (message, conversation) — conversation is None if missing.
     """
-    with pool.connection() as conn:
-        conv = get_conversation(conn, conversation_id)
-        
-    if not conv:
-        return f"Conversation ID {conversation_id} not found or inactive.", None
-        
-    return f"Successfully switched to chat '{conv['title']}' (ID: {conv['id']})", conv
+    conversation = store.get_conversation(conversation_id)
+    if conversation is None:
+        return f"Conversation {conversation_id} not found.", None
+    return f"Switched to '{conversation['title']}'.", conversation
 
 
-def cmd_fetch_history(pool: ConnectionPool, conversation_id: int, limit: int = 20) -> list[dict]:
+def cmd_fetch_history(
+    store: StubConversationStore,
+    conversation_id: int,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
     """
-    Load message history for a given conversation.
+    Load a conversation's messages for the chat transcript.
 
     IN
-        pool: Initialized database connection pool.
-        conversation_id: The ID of the conversation to load.
-        limit: Number of messages to retrieve (defaults to 20).
+        store: the stub store (later: the connection pool).
+        conversation_id: the conversation being opened.
+        limit: maximum messages to return, latest first window.
 
     OUT
-        list[dict]: A list of message records (role, content, etc.) in 
-                    chronological order.
+        Message dicts in chronological order (oldest first), ready
+        to render top to bottom.
     """
-    with pool.connection() as conn:
-        # Retrieve the most recent N messages
-        return get_conversation_messages(conn, conversation_id, limit=limit)
+    return store.fetch_history(conversation_id, limit=limit)
+
+
+def cmd_send_message(
+    store: StubConversationStore,
+    conversation_id: int,
+    user_content: str,
+) -> tuple[str, tuple[dict[str, Any], dict[str, Any]] | None]:
+    """
+    Send one user message and return the turn that was recorded.
+
+    IN
+        store: the stub store (later: pool + Gemini client).
+        conversation_id: the active conversation.
+        user_content: the message text, already stripped/non-empty.
+
+    OUT
+        (message, (user_message, assistant_message)) on success;
+        (message, None) if the conversation no longer exists.
+
+    IMPORTANT
+        - Stub phase: the assistant side is always STUB_REPLY.
+        - Wiring phase: this becomes chat_service.start_chat_turn,
+          which streams chunks; app.py will then render incrementally
+          instead of receiving the finished assistant message here.
+    """
+    turn = store.send_message(conversation_id, user_content)
+    if turn is None:
+        return f"Conversation {conversation_id} not found.", None
+    return "Message sent.", turn
