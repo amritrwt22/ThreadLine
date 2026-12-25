@@ -56,6 +56,7 @@ RELATION TO OTHER FILES
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
@@ -150,6 +151,9 @@ class ThreadLineApp(App):
         self.store = store or StubConversationStore()
         self.boot_warnings = boot_warnings or []
         self._confirm_delete = False
+        # Double Ctrl+C quit: timestamp of first press + reset timer.
+        self._last_ctrl_c: float | None = None
+        self._ctrl_c_timer: Any = None
         self.model_id = model_id
         self.cwd = cwd or Path.cwd()
         self.mode = "landing"
@@ -353,9 +357,37 @@ class ThreadLineApp(App):
             self.query_one("#landing-title", Input).focus()
 
     def action_interrupt(self) -> None:
-        """Ctrl+C: hint at /quit instead of killing the TUI."""
-        if self.mode != "landing":
-            self.set_status("Use /quit to exit.")
+        """
+        Ctrl+C twice within 2s quits; once only shows the hint.
+
+        IMPORTANT
+            - Works on every screen (priority binding).
+            - During generation a single press never stops the
+              reply (locked no-stop rule); the double press quits
+              and the turn is cancelled cleanly by app shutdown,
+              so it is marked failed with partial content kept.
+            - Any other key, or the 2s timer, resets the window.
+        """
+        now = time.monotonic()
+        if (
+            self._last_ctrl_c is not None
+            and now - self._last_ctrl_c <= 2.0
+        ):
+            self.exit()
+            return
+        self._last_ctrl_c = now
+        self.set_status(":: Press Ctrl+C again to quit")
+        if self._ctrl_c_timer is not None:
+            self._ctrl_c_timer.stop()
+        self._ctrl_c_timer = self.set_timer(
+            2.0, self._reset_ctrl_c
+        )
+
+    def _reset_ctrl_c(self) -> None:
+        """Close the double Ctrl+C window and restore the footer."""
+        self._last_ctrl_c = None
+        self._ctrl_c_timer = None
+        self.clear_status()
 
     # ------------------------------------------------------------------
     # LANDING
@@ -398,6 +430,24 @@ class ThreadLineApp(App):
             index == len(self._recent_ids) and bool(self._recent_ids),
             "selected",
         )
+
+    async def on_event(self, event: Any) -> None:
+        """Any key other than Ctrl+C closes the quit window.
+
+        Runs before focused widgets consume the key (typing in an
+        input never reaches on_key), then normal dispatch continues.
+        """
+        from textual.events import Key
+
+        if (
+            isinstance(event, Key)
+            and event.key != "ctrl+c"
+            and self._last_ctrl_c is not None
+        ):
+            if self._ctrl_c_timer is not None:
+                self._ctrl_c_timer.stop()
+            self._reset_ctrl_c()
+        await super().on_event(event)
 
     def on_key(self, event: Any) -> None:
         """
