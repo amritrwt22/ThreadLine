@@ -1,3 +1,4 @@
+import math
 """
 Generate an updated conversation summary using Gemini.
 
@@ -129,7 +130,12 @@ async def generate_summary(
 
     # Exact token count of the generated summary, used independently of
     # the full LLM response's output-token usage.
-    summary_token_count = await llm.count_tokens(summary)
+    try:
+        summary_token_count = await llm.count_tokens(summary)
+    except Exception:
+        # Counting failure must not kill a good summary; use the agreed
+        # character estimate (ceil(chars / 4)), same as chat_service.
+        summary_token_count = math.ceil(len(summary) / 4)
 
     return {
         "summary": summary,
