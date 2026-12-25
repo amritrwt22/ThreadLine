@@ -151,6 +151,7 @@ Screen {{
     height: 3;
 }}
 .title-input:focus {{ border: round {ORANGE}; }}
+.title-input.command-mode {{ color: {COMMAND_BLUE}; }}
 .enter-hint {{ color: {FAINT}; }}
 .enter-hint .key {{ color: {ORANGE}; }}
 
@@ -247,10 +248,14 @@ ConversationItem.--highlight .row-title {{ text-style: bold; }}
 }}
 #user-input:focus {{ border: none; }}
 #user-input.command-mode {{ color: {COMMAND_BLUE}; }}
-#footer {{
-    height: 1;
+#footer {{ height: 1; }}
+#footer.selected {{ background: {SELECTED_BAND}; }}
+#footer-left {{ width: 1fr; color: {MUTED}; text-style: italic; }}
+#footer-left.status {{ color: {STATUS_PINK}; }}
+#footer-left.commands {{ color: {COMMAND_BLUE}; }}
+#footer-right {{
+    width: auto;
     color: {COMMAND_BLUE};
     text-style: italic;
 }}
-#footer.status {{ color: {STATUS_PINK}; }}
 """

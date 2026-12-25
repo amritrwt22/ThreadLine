@@ -180,6 +180,12 @@ history read. Messaging still stub, not saved.
   rule); double press quits and the turn is cancelled cleanly,
   marked failed with partial content kept.
 - `/quit` still works. Esc remains navigation only, not interrupt.
+- Landing now has a footer like other screens: hints left,
+  `/quit` blue right; Ctrl+C pink replaces the whole
+  footer and restores after 2s.
+- Title box commands: `/quit` quits, `/list` opens the list,
+  instead of creating a conversation with that title.
+- Tests: `tests/test_cli_flows.py` (unittest, stub store).
 
 ## Dependency order (bottom-up)
 

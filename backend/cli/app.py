@@ -91,13 +91,16 @@ COMMANDS = [
     ("/quit", "exit"),
 ]
 
-# Footer hint per screen. Landing has no footer (locked design);
-# the footer doubles as the status line on the other screens.
+# Footer per screen: (left hint, right commands). The footer
+# doubles as the pink status line on every screen, landing
+# included (2026-12-25: landing footer replaces enter-hint status).
 FOOTERS = {
-    "landing": "",
-    "list": "↑↓ navigate  ·  Enter open  ·  Esc back",
-    "new": "Esc cancel",
-    "chat": "/home   /new   /list   /quit",
+    "landing": ("", "/quit"),
+    "list": ("↑↓ navigate  ·  Enter open  ·  Esc back", ""),
+    "new": ("Esc cancel", ""),
+    # Chat: "/ commands" teaches the slash menu (rename/delete
+    # live there); only the important commands stay in footer.
+    "chat": ("/ commands  ·  /home   /new   /list   /quit", ""),
 }
 
 # How many recent conversations the landing page shows.
@@ -154,6 +157,7 @@ class ThreadLineApp(App):
         # Double Ctrl+C quit: timestamp of first press + reset timer.
         self._last_ctrl_c: float | None = None
         self._ctrl_c_timer: Any = None
+        self._status_timer: Any = None
         self.model_id = model_id
         self.cwd = cwd or Path.cwd()
         self.mode = "landing"
@@ -204,7 +208,7 @@ class ThreadLineApp(App):
                     classes="title-input",
                 )
                 yield Static(
-                    "Enter ↵ to create  ·  ↓ recent",
+                    "Enter ↵ to create  ·  ↓ recent  ·  type /quit to exit",
                     classes="enter-hint",
                 )
                 yield Static(
@@ -247,7 +251,9 @@ class ThreadLineApp(App):
                 yield ChatInput(
                     id="user-input", placeholder="Message…"
                 )
-            yield Static("", id="footer", classes="hidden")
+            with Horizontal(id="footer"):
+                yield Static("", id="footer-left")
+                yield Static("", id="footer-right")
 
     async def _db(self, fn: Any, *args: Any) -> Any:
         """
@@ -268,6 +274,7 @@ class ThreadLineApp(App):
     async def on_mount(self) -> None:
         """Apply the Rich theme, load recents, focus the title box."""
         self.console.push_theme(CLI_THEME)
+        self.clear_status()
         await self._refresh_recent()
         self.query_one("#landing-title", Input).focus()
 
@@ -286,7 +293,7 @@ class ThreadLineApp(App):
             - Entering list/new remembers the screen we came from
               so Esc returns there.
             - Bottom input shows only in chat; footer shows on
-              list/new/chat, never on landing (locked design).
+              every screen, landing included.
             - Focus lands on the screen's primary control.
         """
         if mode in ("list", "new") and self.mode in ("landing", "chat"):
@@ -303,7 +310,7 @@ class ThreadLineApp(App):
         self.query_one("#input-row").set_class(mode != "chat", "hidden")
         if mode != "chat":
             self._close_menu()
-        self.query_one("#footer").set_class(mode == "landing", "hidden")
+
         self.clear_status()
 
         if mode == "landing":
@@ -320,31 +327,47 @@ class ThreadLineApp(App):
             user_input.value = ""
             user_input.focus()
 
-    def set_status(self, message: str) -> None:
+    def set_status(
+        self, message: str, timeout: float | None = 2.0
+    ) -> None:
         """
-        Show a one-line notice.
+        Show a pink one-line notice replacing the whole footer.
 
-        On landing (no footer) the notice goes into the title box
-        placeholder area via the enter-hint line; elsewhere it
-        replaces the footer hint until the next action.
+        Auto-clears after `timeout` seconds back to the normal
+        footer (commands/hints). Pass timeout=None for notices
+        that must stay until answered (delete y/n, Ctrl+C hint
+        has its own timer).
         """
-        if self.mode == "landing":
-            hint = self.query_one(
-                "#body-landing .enter-hint", Static
+        if self._status_timer is not None:
+            self._status_timer.stop()
+            self._status_timer = None
+        left = self.query_one("#footer-left", Static)
+        left.update(message)
+        left.add_class("status")
+        self.query_one("#footer-right", Static).update("")
+        if timeout is not None:
+            self._status_timer = self.set_timer(
+                timeout, self.clear_status
             )
-            hint.update(message)
-            return
-        footer = self.query_one("#footer", Static)
-        footer.update(message)
-        footer.add_class("status")
 
     def clear_status(self) -> None:
-        """Restore the current screen's hint/footer text."""
+        """Restore the current screen's footer hint + commands."""
         hint = self.query_one("#body-landing .enter-hint", Static)
-        hint.update("Enter ↵ to create  ·  ↓ recent")
-        footer = self.query_one("#footer", Static)
-        footer.update(FOOTERS[self.mode])
-        footer.remove_class("status")
+        hint.update(
+            "Enter ↵ to create  ·  ↓ recent  ·  type /quit to exit"
+        )
+        left_text, right_text = FOOTERS[self.mode]
+        left = self.query_one("#footer-left", Static)
+        if self.mode == "chat":
+            left.update(
+                "[#969696]/ commands[/]  [#737373]·[/]  "
+                "[#64b4ff]/home   /new   /list   /quit[/]"
+            )
+        else:
+            left.update(left_text)
+        left.remove_class("status")
+        left.remove_class("commands")
+        self.query_one("#footer-right", Static).update(right_text)
 
     def action_cancel(self) -> None:
         """
@@ -376,7 +399,9 @@ class ThreadLineApp(App):
             self.exit()
             return
         self._last_ctrl_c = now
-        self.set_status(":: Press Ctrl+C again to quit")
+        self.set_status(
+            ":: Press Ctrl+C again to quit", timeout=None
+        )
         if self._ctrl_c_timer is not None:
             self._ctrl_c_timer.stop()
         self._ctrl_c_timer = self.set_timer(
@@ -429,6 +454,12 @@ class ThreadLineApp(App):
         self.query_one("#view-all").set_class(
             index == len(self._recent_ids) and bool(self._recent_ids),
             "selected",
+        )
+        # Quit is the stop after view-all: full-width grey band
+        # on the footer, consistent with recent-row selection.
+        quit_index = len(self._recent_ids) + 1 if self._recent_ids else 0
+        self.query_one("#footer").set_class(
+            index == quit_index, "selected"
         )
 
     async def on_event(self, event: Any) -> None:
@@ -483,7 +514,13 @@ class ThreadLineApp(App):
             menu.first().set_class(True, "hidden")
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Filter the command menu as the user types "/" in chat."""
+        """Title-box command colour; filter chat command menu."""
+        if event.input.id == "landing-title":
+            # Typing a command (e.g. /quit) turns blue, like chat.
+            event.input.set_class(
+                event.value.startswith("/"), "command-mode"
+            )
+            return
         if event.input.id != "user-input" or self.mode != "chat":
             return
         value = event.value
@@ -545,10 +582,11 @@ class ThreadLineApp(App):
             user_input.cursor_position = len(user_input.value)
 
     def action_landing_down(self) -> None:
-        """Down: title box -> recent rows -> view-all."""
-        if self.mode != "landing" or not self._recent_ids:
+        """Down: title box -> recent -> view-all -> /quit."""
+        if self.mode != "landing":
             return
-        last = len(self._recent_ids)  # view-all index
+        # Last stop is /quit in the footer (index 0 if no recents).
+        last = len(self._recent_ids) + 1 if self._recent_ids else 0
         self._set_landing_selection(
             min(self._landing_selection + 1, last)
         )
@@ -597,10 +635,26 @@ class ThreadLineApp(App):
         ):
             # Enter on a keyboard-selected row/link opens it
             # instead of creating from the (empty) title box.
-            if self._landing_selection < len(self._recent_ids):
+            quit_index = (
+                len(self._recent_ids) + 1 if self._recent_ids else 0
+            )
+            if self._landing_selection == quit_index:
+                self.exit()
+            elif self._landing_selection < len(self._recent_ids):
                 await self.open_conversation(
                     self._recent_ids[self._landing_selection]
                 )
+            else:
+                await self.open_list()
+            return
+
+        if event.input.id == "landing-title" and text.lower() in (
+            "/quit", "/list",
+        ):
+            # Title-box commands act instead of creating a
+            # conversation literally titled "/quit" or "/list".
+            if text.lower() == "/quit":
+                self.exit()
             else:
                 await self.open_list()
             return
@@ -658,7 +712,8 @@ class ThreadLineApp(App):
             self._confirm_delete = True
             self.set_status(
                 f":: Delete '{self.current_conversation_title}'? "
-                "(y/n)"
+                "(y/n)",
+                timeout=None,
             )
             return
         if command == "/quit":
