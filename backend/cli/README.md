@@ -171,6 +171,16 @@ Requirement interview decisions (Amrit approved each):
 Scope: `conversation_service` connected (all 5 functions) +
 history read. Messaging still stub, not saved.
 
+## Slice 3 — Double Ctrl+C quit (2026-12-25)
+
+- Ctrl+C once shows `:: Press Ctrl+C again to quit`; a second press
+  within 2 seconds exits cleanly (DB pool closes via main.py).
+- Works on every screen. Any other key or the 2s timer resets.
+- During generation a single press never stops the reply (no-stop
+  rule); double press quits and the turn is cancelled cleanly,
+  marked failed with partial content kept.
+- `/quit` still works. Esc remains navigation only, not interrupt.
+
 ## Dependency order (bottom-up)
 
 1. `styles.py` — no project imports.
@@ -178,3 +188,4 @@ history read. Messaging still stub, not saved.
 3. `commands.py` — conversation_service + message_repository (real store); stub store for fallback/tests.
 4. `app.py` — orchestrates widgets, styles and commands.
 5. `main.py` / `__main__.py` — launchers.
+
