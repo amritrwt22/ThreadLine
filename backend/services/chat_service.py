@@ -173,7 +173,7 @@ async def start_chat_turn(
     user_content: str,
     llm: GeminiLangChainClient,
     on_text_chunk: Callable[[str], None],
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Run a complete chat turn and stream generated text to the caller.
 
     IN
@@ -330,7 +330,7 @@ async def start_chat_turn(
 
     # T1 has committed; _run_chat_turn now performs T2 on success or T3
     # on generation failure without holding the T1 connection or row lock.
-    await _run_chat_turn(
+    summarized = await _run_chat_turn(
         pool=pool,
         conversation_id=conversation_id,
         user_message_id=turn_ids["user_message_id"],
@@ -341,7 +341,7 @@ async def start_chat_turn(
         on_text_chunk=on_text_chunk,
     )
 
-    return turn_ids
+    return {**turn_ids, "summarized": summarized}
 
 
 async def _run_chat_turn(
@@ -353,7 +353,7 @@ async def _run_chat_turn(
     user_token_count: int,
     llm: GeminiLangChainClient,
     on_text_chunk: Callable[[str], None],
-) -> None:
+) -> bool:
     """Generate, stream, and persist the assistant response for one turn.
 
     IN
@@ -515,7 +515,7 @@ async def _run_chat_turn(
     # T2 runs outside the generation try/except: persistence failures must
     # remain database errors, not be recorded as failed Gemini calls.
     # T2's helper atomically completes the response and updates accounting.
-    _persist_completed_chat_turn(
+    updated_token_count = _persist_completed_chat_turn(
         pool=pool,
         conversation_id=conversation_id,
         assistant_message_id=assistant_message_id,
@@ -533,6 +533,24 @@ async def _run_chat_turn(
             "total_tokens",
         ),
     )
+
+    # Summarization runs after T2 commits, outside its transaction: it makes
+    # a Gemini call, so no DB connection/lock is held, and its failure must
+    # never invalidate the already-saved chat answer.
+    try:
+        return await trigger_summarization(
+            pool=pool,
+            conversation_id=conversation_id,
+            unsummarized_token_count=updated_token_count,
+            llm=llm,
+        )
+    except Exception:
+        logger.exception(
+            "Summarization failed for conversation %s; "
+            "chat answer remains saved.",
+            conversation_id,
+        )
+        return False
 
 
 def stream_chat_turn(
