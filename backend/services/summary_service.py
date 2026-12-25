@@ -89,7 +89,7 @@ async def trigger_summarization(
     conversation_id: int,
     unsummarized_token_count: int,
     llm: GeminiLangChainClient,
-) -> None:
+) -> bool:
     """Check the cached token count and trigger summarization if needed.
 
     IN
@@ -107,7 +107,7 @@ async def trigger_summarization(
             GeminiLangChainClient, shared LLM client instance.
 
     OUT
-        None.
+        bool, True only if a summary was persisted.
 
     IMPORTANT
         - Does not query PostgreSQL to check the token threshold.
@@ -118,9 +118,9 @@ async def trigger_summarization(
 
     # No summarization is needed until the cached count exceeds the threshold.
     if unsummarized_token_count <= SUMMARIZATION_TRIGGER_TOKENS:
-        return
+        return False
 
-    await summarize_conversation(
+    return await summarize_conversation(
         pool=pool,
         conversation_id=conversation_id,
         unsummarized_token_count=unsummarized_token_count,
@@ -192,7 +192,7 @@ async def summarize_conversation(
     conversation_id: int,
     unsummarized_token_count: int,
     llm: GeminiLangChainClient,
-) -> None:
+) -> bool:
     """Coordinate the complete incremental summarization workflow.
 
     IN
@@ -210,7 +210,7 @@ async def summarize_conversation(
             GeminiLangChainClient, shared LLM client instance.
 
     OUT
-        None.
+        bool, True only if a summary was persisted; False when deferred/skipped.
 
     IMPORTANT
         - Loads the existing summary and selects messages using one
@@ -245,7 +245,7 @@ async def summarize_conversation(
                 "without a valid checkpoint.",
                 conversation_id,
             )
-            return
+            return False
 
         # Selection result containing status, selected message records,
         # exact selected token total, and proposed new checkpoint.
@@ -268,7 +268,7 @@ async def summarize_conversation(
             selection_record["missing_message_id"],
             conversation_id,
         )
-        return
+        return False
 
     # There are not enough complete exchanges available to meet the
     # selection target. Do not advance the summary checkpoint.
@@ -278,7 +278,7 @@ async def summarize_conversation(
             "for conversation %s.",
             conversation_id,
         )
-        return
+        return False
 
     # Protect the workflow against an unexpected selector status.
     if selection_status != "selected":
@@ -288,7 +288,7 @@ async def summarize_conversation(
             selection_status,
             conversation_id,
         )
-        return
+        return False
 
     # Chronological repository records selected for summarization.
     selected_messages = selection_record["messages"]
@@ -311,7 +311,7 @@ async def summarize_conversation(
             "for conversation %s.",
             conversation_id,
         )
-        return
+        return False
 
     # ------------------------------------------------------------------
     # 2. CONVERT MESSAGE RECORDS
@@ -391,7 +391,7 @@ async def summarize_conversation(
             error_message,
             conversation_id,
         )
-        return
+        return False
 
     # A generated summary must have a known token count.
     if summary_token_count is None:
@@ -400,7 +400,7 @@ async def summarize_conversation(
             "count for conversation %s.",
             conversation_id,
         )
-        return
+        return False
 
     # ------------------------------------------------------------------
     # 4. PERSIST SUMMARY
@@ -444,3 +444,5 @@ async def summarize_conversation(
         selected_token_count,
         summary_record["token_count"],
     )
+
+    return True
