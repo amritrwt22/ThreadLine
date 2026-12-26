@@ -187,6 +187,22 @@ history read. Messaging still stub, not saved.
   instead of creating a conversation with that title.
 - Tests: `tests/test_cli_flows.py` (unittest, stub store).
 
+## Slice 4 — Model switching (2026-12-26)
+
+- Hardcoded catalog `backend/llm/model_catalog.py`: 7 free-tier
+  Gemini text models with RPM/TPM/RPD (display only, not
+  enforced; no 429 handling yet). `provider` field reserved
+  for future non-Gemini providers.
+- `/model` picker above chat input (✓ current, limits per row);
+  `/model <id>` direct switch; unknown id is a pink error.
+- Header meta is path + conversation only; chat footer right
+  shows `Model · RPM · TPM · RPD`, updated on switch.
+- Choice persists in `~/.threadline/config.json`; `.env`
+  GEMINI_MODEL is the first-run default.
+- Input locked during generation, so switching never cancels
+  an in-flight request. Chat still stub: model_id is the state
+  the wiring phase builds the Gemini client from.
+
 ## Dependency order (bottom-up)
 
 1. `styles.py` — no project imports.
@@ -195,3 +211,5 @@ history read. Messaging still stub, not saved.
 4. `app.py` — orchestrates widgets, styles and commands.
 5. `main.py` / `__main__.py` — launchers.
 
+- Chat footer shows `/home /new /list /model /quit`; slash menu
+  ordered by importance: new, list, model, home, rename, delete, quit.

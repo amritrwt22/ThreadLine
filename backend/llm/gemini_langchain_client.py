@@ -56,7 +56,7 @@ from backend.core.config import Settings
 class GeminiLangChainClient:
     """Reusable asynchronous client for interacting with Google Gemini."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, model: str | None = None) -> None:
         """
         Initialize the Gemini model using application settings.
 
@@ -75,14 +75,14 @@ class GeminiLangChainClient:
             )
         
         # Public model identifier used when recording LLM calls.
-        self.model_name: str = settings.GEMINI_MODEL
+        self.model_name: str = model or settings.GEMINI_MODEL
 
         # Internal LangChain model instance.
         # Used by this class's methods for model interaction.
         # Callers should use the public ainvoke(), astream(), and
         # count_tokens() methods.
         self._model = ChatGoogleGenerativeAI(
-            model=settings.GEMINI_MODEL,
+            model=self.model_name,
             api_key=settings.GEMINI_API_KEY.get_secret_value(),
             timeout=settings.GEMINI_TIMEOUT_SECONDS,
         )

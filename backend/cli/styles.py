@@ -258,4 +258,5 @@ ConversationItem.--highlight .row-title {{ text-style: bold; }}
     color: {COMMAND_BLUE};
     text-style: italic;
 }}
+#footer-right.model-limits {{ color: {FAINT}; }}
 """

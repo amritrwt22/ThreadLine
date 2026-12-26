@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import json
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Input, ListView, Static
 
 from backend.cli import commands
+from backend.llm.model_catalog import MODELS, ModelInfo, get_model
 from backend.cli.commands import StubConversationStore
 from backend.cli.styles import APP_CSS, CLI_THEME
 from backend.cli.widgets import (
@@ -82,10 +84,12 @@ from backend.cli.widgets import (
 )
 
 # Slash commands shown in the autocomplete menu (chat input).
+# Ordered by importance/frequency of use (2026-12-26).
 COMMANDS = [
-    ("/home", "back to landing"),
     ("/new", "new conversation"),
     ("/list", "all conversations"),
+    ("/model", "switch model"),
+    ("/home", "back to landing"),
     ("/rename", "rename this conversation"),
     ("/delete", "delete this conversation"),
     ("/quit", "exit"),
@@ -100,7 +104,7 @@ FOOTERS = {
     "new": ("Esc cancel", ""),
     # Chat: "/ commands" teaches the slash menu (rename/delete
     # live there); only the important commands stay in footer.
-    "chat": ("/ commands  ·  /home   /new   /list   /quit", ""),
+    "chat": ("/ commands  ·  /home   /new   /list   /model   /quit", ""),
 }
 
 # How many recent conversations the landing page shows.
@@ -109,6 +113,28 @@ RECENT_LIMIT = 3
 # Default model label for the header. In the wiring phase this
 # comes from Settings.GEMINI_MODEL; the format is identical.
 DEFAULT_MODEL_ID = "gemini-3.1-flash-lite"
+
+
+CONFIG_PATH = Path.home() / ".threadline" / "config.json"
+
+
+def _load_saved_model() -> str | None:
+    """Saved /model choice id, or None (first run/corrupt)."""
+    try:
+        data = json.loads(CONFIG_PATH.read_text())
+        model_id = data.get("model_id")
+        return model_id if get_model(model_id or "") else None
+    except Exception:
+        return None
+
+
+def _save_model(model_id: str) -> None:
+    """Persist /model choice; failure never breaks switching."""
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps({"model_id": model_id}))
+    except Exception:
+        pass
 
 
 class ThreadLineApp(App):
@@ -158,7 +184,9 @@ class ThreadLineApp(App):
         self._last_ctrl_c: float | None = None
         self._ctrl_c_timer: Any = None
         self._status_timer: Any = None
-        self.model_id = model_id
+        # Saved /model choice wins over the boot default.
+        self.model_id = _load_saved_model() or model_id
+        self._model_picker = False
         self.cwd = cwd or Path.cwd()
         self.mode = "landing"
         self.previous_mode = "landing"
@@ -361,13 +389,21 @@ class ThreadLineApp(App):
         if self.mode == "chat":
             left.update(
                 "[#969696]/ commands[/]  [#737373]·[/]  "
-                "[#64b4ff]/home   /new   /list   /quit[/]"
+                "[#64b4ff]/home   /new   /list   /model   /quit[/]"
             )
         else:
             left.update(left_text)
         left.remove_class("status")
         left.remove_class("commands")
-        self.query_one("#footer-right", Static).update(right_text)
+        if self.mode == "chat":
+            info = get_model(self.model_id)
+            right_text = (
+                f"{info.label} · {info.limits_text()}"
+                if info else self.model_id
+            )
+        right = self.query_one("#footer-right", Static)
+        right.update(right_text)
+        right.set_class(self.mode == "chat", "model-limits")
 
     def action_cancel(self) -> None:
         """
@@ -507,6 +543,7 @@ class ThreadLineApp(App):
 
     def _close_menu(self) -> None:
         """Hide the command menu and clear its state."""
+        self._model_picker = False
         self._menu_items = []
         self._menu_selected = 0
         menu = self.query("#command-menu")
@@ -523,6 +560,8 @@ class ThreadLineApp(App):
             return
         if event.input.id != "user-input" or self.mode != "chat":
             return
+        if self._model_picker:
+            return  # picker owns the menu until Enter/Esc
         value = event.value
         if value.startswith("/") and " " not in value:
             self._menu_items = [
@@ -546,9 +585,33 @@ class ThreadLineApp(App):
                     self._menu_selected + step
                 ) % len(self._menu_items)
                 self.query_one(CommandMenu).show(
-                    self._menu_items, self._menu_selected
+                    self._menu_items, self._menu_selected,
+                    name_width=26 if self._model_picker else 8,
                 )
-            elif event.key == "tab":
+            elif event.key == "enter":
+                event.prevent_default(); event.stop()
+                if self._model_picker:
+                    info = MODELS[self._menu_selected]
+                    self.run_worker(self._switch_model(info))
+                else:
+                    # Enter runs the highlighted command, not the
+                    # partial text typed so far. /rename needs a
+                    # title, so it completes and waits for typing.
+                    chosen = self._menu_items[self._menu_selected][0]
+                    self._close_menu()
+                    if chosen == "/rename":
+                        user_input.value = "/rename "
+                        user_input.cursor_position = len(
+                            user_input.value
+                        )
+                    else:
+                        user_input.value = ""
+                        self.run_worker(
+                            self.on_input_submitted(
+                                Input.Submitted(user_input, chosen)
+                            )
+                        )
+            elif event.key == "tab" and not self._model_picker:
                 event.prevent_default(); event.stop()
                 user_input.value = self._menu_items[
                     self._menu_selected
@@ -708,6 +771,19 @@ class ThreadLineApp(App):
             else:
                 self.set_status(message)
             return
+        if command == "/model":
+            self._open_model_picker()
+            return
+        if command.startswith("/model "):
+            wanted = text[len("/model "):].strip()
+            info = get_model(wanted)
+            if info is None:
+                self.set_status(
+                    f"Unknown model: {wanted}  ·  /model lists models"
+                )
+            else:
+                await self._switch_model(info)
+            return
         if command == "/delete":
             self._confirm_delete = True
             self.set_status(
@@ -728,10 +804,51 @@ class ThreadLineApp(App):
         elif command.startswith("/"):
             self.set_status(
                 f"Unknown command: {text}  ·  "
-                "use /home, /new, /list, /rename, /delete or /quit"
+                "use /home, /new, /list, /rename, /delete, /model or /quit"
             )
         else:
             await self.send_message(text)
+
+    # -- Model picker (/model) -------------------------------------
+
+    def _open_model_picker(self) -> None:
+        """Show catalog models in the menu above chat input."""
+        self._model_picker = True
+        self._menu_items = [
+            (
+                ("✓ " if m.id == self.model_id else "  ") + m.label,
+                m.limits_text(),
+            )
+            for m in MODELS
+        ]
+        self._menu_selected = next(
+            (i for i, m in enumerate(MODELS) if m.id == self.model_id),
+            0,
+        )
+        self.query_one(CommandMenu).show(
+            self._menu_items, self._menu_selected, name_width=26
+        )
+
+    async def _switch_model(self, info: ModelInfo) -> None:
+        """
+        Switch active model; persist; refresh footer.
+
+        Chat is still stub-wired, so no live client exists yet:
+        model_id is the state the wiring phase builds the
+        Gemini client from (GeminiLangChainClient model=...).
+        Input is locked during generation, so a switch can
+        never cancel an in-flight request.
+        """
+        self.model_id = info.id
+        _save_model(info.id)
+        self._close_menu()
+        self.clear_status()
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await transcript.mount(SubLine(
+            f"Model switched to {info.id} · "
+            f"{info.limits_text()} (free tier)"
+        ))
+        transcript.scroll_end(animate=False)
 
     # ------------------------------------------------------------------
     # LIST FLOW

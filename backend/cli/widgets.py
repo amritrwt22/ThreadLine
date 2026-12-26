@@ -329,10 +329,9 @@ class ThreadLineHeader(Horizontal):
 
     def _meta_text(self, conversation_title: str | None) -> str:
         """Meta line, with conversation title inside a chat."""
-        meta = (
-            f"{format_model_name(self.model_id)}  ·  "
-            f"{format_path(self.cwd)}"
-        )
+        # Model + limits live in the chat footer (2026-12-26);
+        # header meta is path + conversation only.
+        meta = format_path(self.cwd)
         if conversation_title:
             meta += (
                 f"  ·  Conversation - "
@@ -611,7 +610,8 @@ class CommandMenu(Vertical):
     """
 
     def show(
-        self, items: list[tuple[str, str]], selected: int
+        self, items: list[tuple[str, str]], selected: int,
+        name_width: int = 8,
     ) -> None:
         """
         Render matching commands.
@@ -623,7 +623,7 @@ class CommandMenu(Vertical):
         self.remove_children()
         for i, (command, description) in enumerate(items):
             row = Text()
-            row.append(f"  {command:<8}", style="bold #64b4ff")
+            row.append(f"  {command:<{name_width}}", style="bold #64b4ff")
             row.append(description, style="#969696")
             self.mount(
                 Static(
