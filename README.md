@@ -1,421 +1,317 @@
-# Threadline
+<div align="center">
 
-A persistent, context-aware AI chatbot built with Python, FastAPI, Streamlit, LangChain, Google Gemini, and PostgreSQL.
+# ThreadLine
 
-Threadline explores the engineering concepts behind conversational AI applications, including persistent conversations, context management, token budgeting, conversation summarization, and streaming LLM responses.
+**A persistent AI chat that lives in your terminal — and remembers
+everything, correctly.**
 
-The goal is to build a maintainable, backend-driven conversational AI application while understanding the engineering decisions behind each component.
+[![Python](https://img.shields.io/badge/python-3.11+-FFD43B?logo=python&logoColor=black)](https://www.python.org)
+[![Textual](https://img.shields.io/badge/textual-0.85.0-8B5CF6)](https://textual.textualize.io)
+[![Rich](https://img.shields.io/badge/rich-13.9.4-FF6B6B)](https://rich.readthedocs.io)
+[![Postgres](https://img.shields.io/badge/postgres-16-4EA8FF?logo=postgresql&logoColor=white)](https://www.postgresql.org)
+[![Psycopg](https://img.shields.io/badge/psycopg-3.3.9-00C2A8)](https://www.psycopg.org)
+[![FastAPI](https://img.shields.io/badge/fastapi-0.165.0-00C853?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![Gemini](https://img.shields.io/badge/gemini-langchain-B388FF?logo=googlegemini&logoColor=white)](https://ai.google.dev)
+[![Docker](https://img.shields.io/badge/docker-compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com)
 
-## Tech Stack
+</div>
 
-| Component | Technology |
+---
+
+> Most chat apps treat conversation history as a list they resend until it
+> breaks: the context window fills, the bill grows, a refresh loses the
+> thread, two tabs corrupt each other's state.
+>
+> **ThreadLine treats a conversation as data with invariants.** Every turn
+> is accepted, streamed and persisted through explicit database
+> transactions. Long threads are compressed by rolling summarization
+> instead of being truncated. Token usage is accounted honestly, every
+> LLM call is logged, and the whole thing runs in a sleek terminal UI —
+> no browser, no account, your data in your Postgres.
+
+---
+
+### Flow diagram — one message, end to end
+
+What happens between pressing Enter and the input unlocking: the turn is
+accepted in T1, context is loaded, Gemini streams with no database
+connection held, the result lands in T2 (or T3 on failure), and only then
+does summarization get its chance.
+
+```mermaid
+sequenceDiagram
+    participant U as You (TUI)
+    participant C as Chat service
+    participant DB as PostgreSQL
+    participant G as Gemini
+    participant S as Summary service
+    U->>C: send message (input locks, spinner)
+    C->>DB: T1: lock conversation, check stale head + busy
+    C->>DB: T1: save your message + empty assistant row, advance head
+    DB-->>C: commit — lock and connection released
+    C->>DB: load rolling summary + completed history after checkpoint
+    C->>G: system prompt + summary + history + your message
+    G-->>C: streamed text chunks
+    C-->>U: chunks rendered live as markdown
+    alt generation succeeds
+        C->>DB: T2: save final reply, log llm_call, add tokens to unsummarized_token_count
+        C->>S: trigger summarization check
+        S->>DB: if counter > 4000: load older exchanges
+        S->>G: merge old summary + older exchanges
+        S->>DB: T4: save new summary (checkpoint CAS), subtract summarized tokens
+        S-->>U: ⎿ Conversation summarized (only if it ran)
+    else generation fails
+        C->>DB: T3: mark reply failed, keep partial text, log failed llm_call
+        C-->>U: error shown, your message stays saved
+    end
+    C-->>U: input unlocks
+```
+
+### Architecture diagram — how the entities connect
+
+Every box is a real module in `backend/`. The TUI talks to services and
+the model catalog; services talk to repositories and the Gemini client;
+only repositories touch PostgreSQL and only the LLM layer talks to
+Gemini. Settings and the connection pool are injected from below.
+
+```mermaid
+graph TD
+    TUI["Terminal UI<br/>backend/cli/"] --> CONV["Conversation service"]
+    TUI --> CHAT["Chat service"]
+    TUI --> CAT["Model catalog<br/>backend/llm/model_catalog.py"]
+    CHAT --> CTX["Context builder"]
+    CHAT --> SUM["Summary service"]
+    CONV --> REPO["Repositories<br/>SQL only"]
+    CHAT --> REPO
+    SUM --> REPO
+    CTX --> REPO
+    REPO --> DB[("PostgreSQL<br/>conversations · messages<br/>summaries · llm_calls")]
+    CHAT --> LLM["Gemini client<br/>backend/llm/"]
+    SUM --> LLM
+    LLM --> GEM["Google Gemini"]
+    CFG["Settings + pool<br/>core/config · db/database"] -.-> TUI
+    CFG -.-> REPO
+    CFG -.-> LLM
+```
+
+**No database connection is ever held while Gemini generates.** Locks are
+taken for fast SQL, released, and only then does the slow network call
+happen.
+
+---
+
+
+---
+
+## The design decisions everything rests on
+
+**A turn is a transaction story in three acts.**
+
+```text
+T1  accept    lock conversation row → stale-head check → busy check
+              insert user message + assistant placeholder (same turn_id)
+              advance latest_turn_id → COMMIT, release everything
+
+    generate  build context (summary + recent completed history)
+              stream Gemini chunks to the UI, no DB connection held
+
+T2  succeed   finalize assistant completed + log llm_call
+              + increment unsummarized counter → COMMIT
+T3  fail      mark failed, keep partial content, log failed call
+              counter untouched, turn excluded from future context
+```
+
+| Failure | Caught by |
 |---|---|
-| Language | Python |
-| Backend | FastAPI |
-| Frontend | Streamlit |
-| LLM | Google Gemini |
-| LLM Framework | LangChain |
-| Database | PostgreSQL 16 |
-| Database Driver | Psycopg 3 |
-| Connection Pooling | Psycopg Connection Pool |
-| Vector Extension | pgvector (reserved for future use) |
-| Database Containerization | Docker Compose |
-| Database Management | DBeaver |
-| API Communication | REST and Server-Sent Events (SSE) |
-| Data Validation | Pydantic |
-| Configuration | Pydantic Settings |
+| Two tabs send at once | conversation row lock in T1 serializes them |
+| Stale tab submits old state | `expected_previous_turn_id` vs `latest_turn_id` |
+| Second send during generation | busy check — rejected, never queued |
+| Crash mid-generation | placeholder row already persisted in T1 |
+| Gemini quota/error mid-stream | T3 keeps partial, user message stays |
+| Summarization fails | reply already saved; summary is a best-effort cache |
+| Concurrent summarization | checkpoint compare-and-swap in T4 |
+
+**Summarization is a cache refresh, not part of the reply path.** When
+unsummarized tokens pass 4,000, older complete exchanges merge into one
+replacement summary; the newest ~2,000 tokens stay verbatim. Original
+messages are never deleted — the summary can always be rebuilt.
+
+**Token counts are never faked.** Provider usage when reported,
+`ceil(chars/4)` estimate as fallback, `NULL` means unknown. Every call —
+chat or summarization, success or failure — lands in `llm_calls`.
+
+---
+
+## Use cases
+
+- **Long-running technical threads** — debugging sessions, design
+  discussions and learning topics that span days, where summarization
+  keeps context affordable without losing the thread.
+- **A personal, self-hosted assistant** — your conversations in your
+  Postgres, your API key, no account and no vendor lock-in on history.
+- **Free-tier Gemini, used well** — model picker with RPM/TPM/RPD limits
+  visible, summarization to stretch quota, per-call usage logging to see
+  where tokens actually go.
+- **Terminal-first workflow** — chat beside your editor and shell,
+  keyboard-only navigation, slash commands, markdown replies.
+- **A reference backend for conversational AI** — transport-independent
+  services, explicit transactions, documented decisions; the FastAPI
+  layer can reuse the same services for a hosted version.
+
+---
+
+## Quick start
+
+**Requires** Docker, Python 3.11+, the `psql` client, and a
+[Gemini API key](https://aistudio.google.com/apikey) (free tier is enough).
+
+```bash
+git clone https://github.com/amritrwt22/ThreadLine.git
+cd ThreadLine
+
+docker compose up -d          # PostgreSQL 16 on port 5434
+cp .env.example .env          # set DATABASE_URL and GEMINI_API_KEY
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f backend/db/schema.sql
+
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pip install langchain-core langchain-google-genai
+
+python -m backend.cli
+```
+
+If the database is unreachable the app still opens in stub mode with
+warnings instead of crashing — fix `.env`/Docker and restart.
+
+> Live replies inside the TUI are the next slice: chat and summarization
+> services are complete at the service layer, and the CLI currently
+> shows a stub reply while wiring lands.
+
+### Commands
+
+| Command | Action |
+|---|---|
+| `/new` | New conversation |
+| `/list` | All conversations |
+| `/model` | Switch model (picker with free-tier limits) |
+| `/home` | Back to landing |
+| `/rename <title>` | Rename current conversation |
+| `/delete` | Delete current conversation (confirm y/n) |
+| `/quit` | Exit (or Ctrl+C twice) |
+
+---
 
 ## Architecture
 
-Threadline follows a client-server architecture with a modular backend.
-
-The frontend and backend are independent components that communicate through HTTP APIs.
-
-### High-Level Architecture
-
 ```text
-                 USER
-                   |
-                   v
-          +------------------+
-          |    Streamlit     |
-          |    Frontend      |
-          +------------------+
-                   |
-             HTTP / SSE
-                   |
-                   v
-          +------------------+
-          |     FastAPI      |
-          |     Backend      |
-          +------------------+
-                   |
-          +--------+---------+
-          |                  |
-          v                  v
-   +-------------+    +---------------+
-   |   Services  |    |  PostgreSQL   |
-   |             |    |               |
-   | Conversation|    | Conversations |
-   | Context     |    | Messages      |
-   | Prompt      |    | Summaries     |
-   | LLM         |    | Prompt Versions|
-   +-------------+    +---------------+
-          |
-          v
-   +-------------+
-   |  LangChain  |
-   +-------------+
-          |
-          v
-   +-------------+
-   |   Gemini    |
-   +-------------+
+┌─────────────────────────────┐
+│  Terminal UI (Textual)      │  backend/cli/
+│  landing · list · chat      │
+│  /new /list /model /quit    │
+└──────────────┬──────────────┘
+               │ in-process calls (no HTTP hop)
+┌──────────────▼──────────────┐
+│  Services                   │  backend/services/
+│  chat · summarization       │  transport-independent:
+│  context · conversations    │  FastAPI can reuse them later
+└──────┬───────────────┬──────┘
+       │               │
+┌──────▼──────┐ ┌──────▼──────────────┐
+│ PostgreSQL  │ │ Gemini via LangChain │  backend/llm/
+│ schema +    │ │ streaming, token     │
+│ repositories│ │ counting, model      │
+│ backend/db/ │ │ catalog              │
+└─────────────┘ └─────────────────────┘
 ```
 
-### Component Responsibilities
+Services own workflow and transaction boundaries; repositories execute
+SQL only and never manage transactions.
 
-- **Streamlit:** Handles the chat interface and user interactions.
-- **FastAPI:** Exposes APIs and coordinates application logic.
-- **Services:** Handle conversation management, context construction, prompt management, and LLM orchestration.
-- **LangChain:** Manages interaction with the language model.
-- **Google Gemini:** Generates AI responses.
-- **Psycopg 3:** Handles PostgreSQL connectivity, SQL execution, and connection pooling.
-- **PostgreSQL:** Persists conversations, messages, summaries, and other application data.
+## How it works
 
-The frontend never connects directly to PostgreSQL or invokes Gemini. All application operations go through the FastAPI backend.
+| Layer | Where | What it does |
+|---|---|---|
+| Terminal UI | `backend/cli/` | Textual screens, slash commands, model picker, markdown |
+| Chat service | `backend/services/chat_service.py` | T1/T2/T3 turn lifecycle, streaming, failure semantics |
+| Turn persistence | `backend/services/chat/turn_persistence.py` | SQL steps inside caller-owned transactions |
+| Summarization | `backend/services/summary_service.py` + `summarization/` | trigger, selection, generation, CAS persistence (T4) |
+| Context builder | `backend/services/chat_context_builder.py` | summary + completed history, exclusive boundary |
+| Repositories | `backend/db/repositories/` | SQL only; never manage transactions |
+| LLM | `backend/llm/` | Gemini client, model catalog, prompt loader |
 
-## Project Structure
+### Four tables
+
+```mermaid
+erDiagram
+    conversations ||--o{ messages : ""
+    conversations ||--o| conversation_summaries : ""
+    conversations ||--o{ llm_calls : ""
+    messages ||--o{ llm_calls : "optional"
+```
+
+| Table | Holds |
+|---|---|
+| `conversations` | title, `latest_turn_id` head, cached unsummarized counter, soft-delete |
+| `messages` | user/assistant rows sharing `turn_id`, status, token count |
+| `conversation_summaries` | one rolling summary + `through_message_id` checkpoint |
+| `llm_calls` | every provider call: model, tokens, status, error |
+
+**Messages are the source of truth; the summary and counter are caches.**
+That single rule is what makes summarization safe to fail, retry and
+rebuild.
+
+### Diagrams
+
+Flow, decision and implementation cards for every component — schema,
+repositories, summarization, context, chat service, CLI, whole system —
+in [`backend/diagrams/`](backend/diagrams/README.md).
+
+![Schema](backend/diagrams/01a-schema-structure.png)
+
+---
+
+## Project structure
 
 ```text
 threadline/
-│
 ├── backend/
-│   ├── api/
-│   │
-│   ├── core/
-│   │
-│   ├── db/
-│   │
-│   ├── models/
-│   │
-│   ├── schemas/
-│   │
-│   ├── services/
-│   │
-│   └── main.py
-│
-├── frontend/
-│   └── app.py
-│
-├── tests/
-│
+│   ├── cli/            # Textual TUI
+│   ├── services/       # chat, summarization, context, conversations
+│   ├── db/             # schema.sql, pool, repositories/
+│   ├── llm/            # Gemini client, model catalog, prompts loader
+│   ├── prompts/        # Git-tracked system prompts
+│   ├── diagrams/       # flow / decision / implementation cards
+│   ├── core/           # settings
+│   └── main.py         # FastAPI skeleton
+├── docs/               # design records
+├── tests/              # unit + integration (pytest)
 ├── docker-compose.yml
-├── requirements.txt
-├── .env
-├── .env.example
-├── .gitignore
-└── README.md
+└── requirements.txt
 ```
 
-## Backend Directory Explained
-
-The backend is organized into modules based on their responsibilities. Each directory has a specific purpose.
-
-### 1. `backend/api/` — API Routes
-
-Contains FastAPI route handlers.
-
-These functions receive HTTP requests, validate incoming data, invoke the appropriate service, and return HTTP responses.
-
-Responsibilities:
-
-- Define API endpoints.
-- Handle HTTP methods such as GET, POST, PATCH, and DELETE.
-- Receive request parameters and payloads.
-- Invoke service-layer functions.
-- Return appropriate responses and status codes.
-- Handle HTTP-specific errors.
-- Expose streaming endpoints using Server-Sent Events (SSE).
-
-Example endpoints:
-
-- `POST /conversations`
-- `GET /conversations`
-- `GET /conversations/{id}`
-- `DELETE /conversations/{id}`
-- `POST /conversations/{id}/messages/stream`
-
-API routes should remain lightweight. Complex business logic, database queries, and LLM orchestration belong in their respective layers.
-
-### 2. `backend/core/` — Application Configuration
-
-Contains application-wide configuration and shared infrastructure settings.
-
-Responsibilities:
-
-- Load environment variables.
-- Manage application settings.
-- Configure API keys and external service settings.
-- Define shared constants.
-- Configure logging.
-
-Examples:
-
-- Database connection URL.
-- Gemini API configuration.
-- Application environment settings.
-- Logging configuration.
-
-Secrets and environment-specific configuration must be loaded from environment variables rather than hardcoded in the application.
-
-### 3. `backend/db/` — Database Connectivity
-
-Contains PostgreSQL connection and connection pool management code.
-
-Threadline uses Psycopg 3 with raw SQL instead of an Object-Relational Mapper (ORM).
-
-Responsibilities:
-
-- Configure the Psycopg connection pool.
-- Provide database connections to FastAPI endpoints.
-- Manage connection acquisition and release.
-- Handle database transactions.
-- Manage connection pool startup and shutdown.
-
-Database queries are executed using SQL and Psycopg cursors.
-
-Connection pooling allows the application to reuse existing database connections instead of establishing a new connection for every request.
-
-### 4. `backend/models/` — Domain Models
-
-Contains Python models representing the application's core domain entities, where needed.
-
-Responsibilities:
-
-- Represent conversations and messages as Python objects.
-- Define domain-level data structures.
-- Separate application data representation from database access.
-
-Planned domain entities:
-
-- `Conversation`
-- `Message`
-- `PromptVersion`
-
-Database tables, columns, relationships, and constraints are managed through SQL schema definitions and raw SQL queries rather than ORM models.
-
-### 5. `backend/schemas/` — API Data Schemas
-
-Contains Pydantic schemas that define the structure of incoming requests and outgoing API responses.
-
-Responsibilities:
-
-- Validate incoming request data.
-- Define API response structures.
-- Enforce data types and validation rules.
-- Separate API contracts from internal application representations.
-
-Examples:
-
-- `ConversationCreate`
-- `ConversationResponse`
-- `MessageCreate`
-- `MessageResponse`
-
-**Difference between models and schemas:**
-
-- Domain models represent application entities and their data.
-- Schemas define the structure and validation rules of API requests and responses.
-
-### 6. `backend/services/` — Business Logic
-
-Contains the core application logic.
-
-Responsibilities:
-
-- Implement conversation management.
-- Implement message persistence operations.
-- Construct LLM prompts.
-- Invoke LangChain and Gemini.
-- Retrieve conversation history.
-- Manage context windows and token budgets.
-- Summarize older conversation history.
-- Track token usage.
-- Coordinate database operations and LLM calls.
-
-Services should be reusable and independent of HTTP-specific details wherever practical.
-
-### 7. `backend/main.py` — Application Entry Point
-
-The entry point of the FastAPI application.
-
-Responsibilities:
-
-- Create the FastAPI application instance.
-- Register API routers.
-- Configure middleware.
-- Manage application lifecycle events.
-- Initialize and close the database connection pool.
-- Expose the application to Uvicorn.
-
-The application will be started using Uvicorn.
-
-## Frontend Directory
-
-### `frontend/` — Streamlit User Interface
-
-Contains the Streamlit frontend.
-
-Responsibilities:
-
-- Render the chat interface.
-- Display the conversation list.
-- Allow users to create, switch, and delete conversations.
-- Display conversation history.
-- Accept user messages.
-- Communicate with the FastAPI backend.
-- Display streamed AI responses.
-- Show loading states and errors.
-
-The frontend acts as a client of the backend. It should not contain database operations, business logic, or Gemini API credentials.
-
-## Tests Directory
-
-### `tests/` — Automated Testing
-
-Contains automated tests for the application's components.
-
-Planned test areas:
-
-- API endpoint tests.
-- Service-layer tests.
-- Database operation tests.
-- Conversation management tests.
-- Context management tests.
-- Prompt construction tests.
-- Streaming response tests.
-
-Tests should help verify both individual components and important application workflows.
-
-## Root-Level Files
-
-| File | Purpose |
-|---|---|
-| `docker-compose.yml` | Configure and run PostgreSQL using Docker Compose |
-| `requirements.txt` | Python project dependencies |
-| `.env` | Local environment variables and secrets |
-| `.env.example` | Example environment variable configuration without real secrets |
-| `.gitignore` | Files and directories Git should ignore |
-| `README.md` | Project documentation |
-
-## Request Flow
-
-When a user sends a chat message, the following workflow takes place:
-
-1. Streamlit sends an HTTP request to FastAPI.
-2. An API route receives the request.
-3. A Pydantic schema validates the incoming payload.
-4. The service layer retrieves the relevant conversation history from PostgreSQL.
-5. Context management constructs the model input within the available token budget.
-6. LangChain invokes Google Gemini.
-7. The backend streams the generated response to Streamlit using SSE.
-8. The completed response is persisted in PostgreSQL.
-9. The frontend displays the response to the user.
-
-## Planned Features
-
-The core application will focus on the following capabilities:
-
-### Conversation Management
-
-- Create multiple independent conversations.
-- Generate unique conversation IDs.
-- Switch between conversations.
-- Delete conversations.
-- Generate conversation titles.
-- Persist conversation history.
-
-### LLM Integration
-
-- Integrate Google Gemini through LangChain.
-- Stream generated responses.
-- Maintain configurable system prompts.
-- Track token usage.
-
-### Context Management
-
-- Retrieve relevant conversation history.
-- Manage model context windows.
-- Implement token budgeting.
-- Summarize older conversation history.
-- Preserve original messages while maintaining compact summaries.
-
-### Prompt Management
-
-- Maintain versioned system prompts.
-- Separate system instructions from conversation messages.
-- Track which prompt version is used.
-
-### Backend Reliability
-
-- Use database connection pooling.
-- Manage database transactions.
-- Handle API and LLM errors.
-- Validate incoming requests.
-- Test important application workflows.
-
-## Deferred Features
-
-The following features are intentionally postponed until the core application is complete.
-
-- User registration and authentication.
-- JWT-based authentication.
-- Multi-user access control.
-- User-specific conversation isolation.
-- Password reset and session management.
-- Retrieval-Augmented Generation (RAG).
-- Embedding generation and vector search.
-- AI agents and tool calling.
-- Model Context Protocol (MCP) integration.
-- File uploads and document processing.
-- Multiple LLM providers.
-- Voice and image interactions.
-- Advanced analytics and monitoring.
-
-The PostgreSQL deployment uses the pgvector-enabled image so vector capabilities can be explored later without changing the database image. Embeddings and vector search are not part of the initial implementation.
-
-**Deployment note:** Authentication and user isolation are deferred. Until they are implemented, the application must remain private or otherwise access-restricted.
-
-## Development Setup
-
-Local development uses the following tools:
-
-- Python virtual environment for dependency isolation.
-- PostgreSQL running through Docker Compose.
-- Psycopg 3 for database connectivity.
-- FastAPI running through Uvicorn.
-- Streamlit running independently.
-- DBeaver for database inspection and SQL execution.
-
-Environment-specific values and API keys are configured through `.env`. The `.env.example` file provides a template for setting up the project on another machine.
-
-See the project requirements document for detailed functional and non-functional requirements.
-
-## Project Philosophy
-
-Threadline is a learning-oriented, production-inspired application.
-
-The objective is to understand the engineering decisions behind conversational AI systems and implement them through a small, maintainable application.
-
-The focus is on:
-
-- Clear separation of responsibilities.
-- Explicit database operations using SQL.
-- Reliable conversation persistence.
-- Efficient context management.
-- Streaming LLM interactions.
-- Maintainable backend architecture.
-- Testing and handling failure scenarios.
-
-Rather than unnecessarily expanding the scope, Threadline prioritizes building a reliable core application and understanding the engineering behind it.
+## Design documents
+
+- [`docs/chat_service.md`](docs/chat_service.md) — chat turn design
+- [`docs/chat_service_concurrency_decisions.md`](docs/chat_service_concurrency_decisions.md) — concurrency decisions
+- [`docs/deployment.md`](docs/deployment.md) — packaging phases
+- [`docs/gemini_api_limits.md`](docs/gemini_api_limits.md) — free-tier limits and quota design
+
+---
+
+## Future scope
+
+- **Live chat wiring** — streaming replies in the TUI with error and
+  summarized notices (next slice).
+- **Quota-aware errors** — on 429, name the quota hit (RPM/TPM/RPD),
+  show exact retry time, suggest a model switch; never auto-switch.
+- **One-command packaging** — Docker Compose app + database with
+  first-run API-key setup; hosted multi-user version after that.
+- **Recovery and admission control** — startup cleanup of stranded
+  `streaming` turns; bounded concurrent generations across
+  conversations.
+- **Context budget + `/compact`** — explicit prompt budget with visible
+  behaviour instead of silent trimming.
+- **Tools and MCP** — budgeted tool rounds, and ThreadLine as a client
+  for external tool servers.
+- **Search and memory** — pgvector is already in the database image;
+  semantic search over past conversations is a natural extension.
