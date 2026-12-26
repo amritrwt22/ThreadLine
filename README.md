@@ -18,17 +18,23 @@ everything, correctly.**
 
 ---
 
-> Most chat apps treat conversation history as a list they resend until it
-> breaks: the context window fills, the bill grows, a refresh loses the
-> thread, two tabs corrupt each other's state.
+> Most chat apps keep the whole history in a list and resend it with
+> every message. As the conversation grows, that gets slow, expensive,
+> and easy to break — a crash loses messages, and sending from two
+> places at once can mix up the thread.
 >
-> **ThreadLine treats a conversation as data with invariants.** Every turn
-> is accepted, streamed and persisted through explicit database
-> transactions. Long threads are compressed by rolling summarization
-> instead of being truncated. Token usage is accounted honestly, every
-> LLM call is logged, and the whole thing runs in a sleek terminal UI —
-> no browser, no account, your data in your Postgres.
-
+> **ThreadLine is an AI chat app that runs in your terminal and stores
+> every conversation safely in PostgreSQL.** Each message and reply is
+> saved step by step, so nothing is lost or corrupted if something fails
+> midway. Very long conversations are automatically summarized, so the
+> model keeps the important context without resending everything. You
+> can also switch Gemini models mid-chat, with each model's free-tier
+> limits shown before you pick it.
+>
+> The interface is a clean, keyboard-first terminal UI inspired by
+> Claude Code: type a title to start a conversation, reopen recent
+> threads, read markdown replies, and use slash commands like `/new`,
+> `/list` and `/model` — all without leaving the terminal.
 ---
 
 ### Flow diagram — one message, end to end
