@@ -260,7 +260,16 @@ class MaskLogo(Static):
         self.set_interval(4.0, self._idle_blink)
 
     def on_click(self) -> None:
-        """Play the click animation (ignored while already playing)."""
+        """Play the animation on click."""
+        self.play_animation()
+
+    def play_animation(self) -> None:
+        """
+        Play the one-shot mask animation (ignored while playing).
+
+        Triggered by clicking the logo and by sending a message;
+        runs once through the frames, never loops.
+        """
         if self._animating:
             return
         self._animating = True

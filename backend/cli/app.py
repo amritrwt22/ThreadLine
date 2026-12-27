@@ -48,7 +48,8 @@ CURRENT STATE: REAL DATA, REAL CHAT (2026-12-27)
 RELATION TO OTHER FILES
     - main.py instantiates ThreadLineApp and runs it.
     - widgets.py: ThreadLineHeader, RecentRow, ConversationItem,
-      MessageBlock, ChatInput.
+      MaskLogo,
+    MessageBlock, ChatInput.
     - styles.py: APP_CSS stylesheet + CLI_THEME Rich styles.
     - commands.py: cmd_* controllers; the only data source.
 """
@@ -74,6 +75,7 @@ from backend.cli.widgets import (
     ChatInput,
     CommandMenu,
     ConversationItem,
+    MaskLogo,
     MessageBlock,
     StatusLine,
     SubLine,
@@ -987,6 +989,8 @@ class ThreadLineApp(App):
             return
         self._history.append(text)
         self._history_index = None
+        # One-shot mask animation on send, same as clicking it.
+        self.query_one("#mask-logo", MaskLogo).play_animation()
         transcript = self.query_one("#transcript", VerticalScroll)
         await transcript.mount(MessageBlock("user", text))
         thinking = ThinkingSpinner()
