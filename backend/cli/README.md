@@ -266,6 +266,9 @@ Decisions locked:
 
 Slice 5 complete pending: DB-down-mid-session guard, generation
 timeout, double Ctrl+C during generation.
+- Head resync on send error: failed turn may advance DB head
+  in T1 while UI expects old head, bricking later sends as
+  stale. Except path re-reads latest_turn_id (_resync_head).
 
 ## Dependency order (bottom-up)
 

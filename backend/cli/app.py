@@ -965,6 +965,37 @@ class ThreadLineApp(App):
     # CHAT FLOW
     # ------------------------------------------------------------------
 
+    async def _resync_head(self) -> None:
+        """
+        Re-read the open conversation head from the database.
+
+        INTENT
+            After a failed turn, the DB head may have advanced
+            (T1 saved the turn) while the UI still expects the
+            old head, which would make every later send fail the
+            stale check. Copying latest_turn_id from a fresh
+            fetch fixes the expected value; the stale check
+            itself stays in force for the next send.
+
+        IMPORTANT
+            Best effort: if the fetch fails (database down),
+            keep the old head; the original send error is the
+            one shown to the user.
+        """
+        if self.current_conversation_id is None:
+            return
+        try:
+            _message, conversation = await self._db(
+                commands.cmd_select_conversation, self.store,
+                self.current_conversation_id,
+            )
+        except Exception:
+            return
+        if conversation is not None:
+            self._expected_previous_turn_id = conversation.get(
+                "latest_turn_id"
+            )
+
     async def send_message(self, text: str) -> None:
         """
         Send one message; stream the real reply into the transcript.
@@ -1029,6 +1060,10 @@ class ThreadLineApp(App):
             )
         except Exception as exc:
             thinking.remove()
+            # T1 may have advanced the DB head before this turn
+            # failed; resync so the next send is not rejected as
+            # stale forever.
+            await self._resync_head()
             self.set_status(str(exc))
             return
         finally:
