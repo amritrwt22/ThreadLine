@@ -111,7 +111,7 @@ def main() -> None:
                 "GEMINI_API_KEY not set — add it to .env",
             ]
         # Boot succeeded: real store backed by pool + Gemini client.
-        store = RealConversationStore(pool, gemini_client)
+        store = RealConversationStore(pool, gemini_client, settings)
     except Exception:
         # Any boot failure: log it, close half-open pool, unavailable mode.
         logger.exception("Database boot failed; unavailable mode.")

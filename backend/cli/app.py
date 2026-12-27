@@ -840,14 +840,14 @@ class ThreadLineApp(App):
         """
         Switch active model; persist; refresh footer.
 
-        NOTE: client rebuild on switch lands later in Slice 5;
-        until then model_id/footer change immediately and the
-        boot client keeps answering.
+        Store rebuilds its Gemini client for the new model, so
+        the next send uses it immediately, no restart needed.
         Input is locked during generation, so a switch can
         never cancel an in-flight request.
         """
         self.model_id = info.id
         _save_model(info.id)
+        await self.store.switch_model(info.id)
         self._close_menu()
         self.clear_status()
         transcript = self.query_one("#transcript", VerticalScroll)

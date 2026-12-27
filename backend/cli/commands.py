@@ -110,6 +110,10 @@ class UnavailableStore:
         """Cannot send without a database; error only, no fake reply."""
         raise DatabaseUnavailableError(self._ERROR)
 
+    async def switch_model(self, model_id: str) -> None:
+        """No client to rebuild without a database; footer-only."""
+        return None
+
 
 # -----------------------------------------------------------------------------
 # REAL STORE (PostgreSQL via conversation_service)
@@ -138,7 +142,9 @@ class RealConversationStore:
         - send_turn runs a real streamed turn via chat_service.
     """
 
-    def __init__(self, pool: Any, gemini_client: Any = None) -> None:
+    def __init__(
+        self, pool: Any, gemini_client: Any = None, settings: Any = None
+    ) -> None:
         """
         IN
             pool: open psycopg ConnectionPool (owned by main.py,
@@ -147,9 +153,13 @@ class RealConversationStore:
                   the saved /model choice, or None when no API key
                   is configured (degraded mode: sending blocked,
                   conversations still readable). Owned by main.py.
+            settings: Settings loaded from .env at boot, kept so
+                  switch_model can rebuild the client for a new
+                  model without restarting the app.
         """
         self._pool = pool
         self.gemini_client = gemini_client
+        self._settings = settings
 
     def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
         """Active conversations, last activity (updated_at) first."""
@@ -252,6 +262,44 @@ class RealConversationStore:
             self.gemini_client,
             on_text_chunk,
         )
+
+
+    async def switch_model(self, model_id: str) -> None:
+        """
+        Rebuild the Gemini client for a newly selected model.
+
+        INTENT
+            Model name is baked into the LangChain client at
+            construction, so switching means building a new client
+            from saved settings, swapping it in, then closing the
+            old one. Swap before close so there is never a moment
+            with a dead client. Input is locked during generation,
+            so the old client is never closed mid-request.
+
+        IN
+            model_id: catalog id chosen via /model.
+
+        IMPORTANT
+            No-op in degraded mode (no settings or no API key):
+            footer/config still change, sending keeps erroring
+            until a key is added and the app restarts.
+        """
+        if self._settings is None:
+            return
+        from backend.llm.gemini_langchain_client import (
+            GeminiLangChainClient,
+        )
+
+        try:
+            new_client = GeminiLangChainClient(
+                self._settings, model=model_id
+            )
+        except ValueError:
+            return
+        old_client = self.gemini_client
+        self.gemini_client = new_client
+        if old_client is not None:
+            await old_client.aclose()
 
 
 # -----------------------------------------------------------------------------

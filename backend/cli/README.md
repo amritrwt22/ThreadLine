@@ -258,7 +258,14 @@ Decisions locked:
   create/send); missing API key = error on send, nothing saved
   (check runs before T1, typed message not persisted either).
 
-Pending in this slice: `/model` client rebuild.
+- Step 5 (done): `/model` client rebuild. Store keeps boot
+  `settings` and `switch_model()` builds a new Gemini client
+  from them, swaps it in, closes the old; app.py calls it on
+  switch. No restart needed; degraded/unavailable modes no-op.
+  Helium/Hydrogen removed from catalog (hang/too slow, 20 RPD).
+
+Slice 5 complete pending: DB-down-mid-session guard, generation
+timeout, double Ctrl+C during generation.
 
 ## Dependency order (bottom-up)
 
