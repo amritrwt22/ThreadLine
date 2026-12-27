@@ -18,7 +18,7 @@ RESPONSIBILITIES
       (assistant rows left streaming by a crashed run are marked
       failed, so their conversations are not blocked forever).
     - Pick the store: RealConversationStore when boot succeeds,
-      StubConversationStore with warnings when it does not.
+      UnavailableStore with warnings when it does not.
     - Instantiate ThreadLineApp and start its event loop.
     - Exit cleanly on Ctrl+C at the process level; close the pool.
 
@@ -27,7 +27,7 @@ RELATION TO OTHER FILES
     - Boot (2026-12-24): Settings + PostgreSQL pool are created
       here and injected as RealConversationStore. If the database
       is unreachable, Claude-style fallback: app still opens in
-      stub mode with amber warnings, nothing is saved.
+      unavailable mode with amber warnings, nothing is saved.
 
 IMPORTANT
     - Keep this file thin. If logic is growing here, it belongs in
@@ -40,7 +40,7 @@ import tempfile
 from pathlib import Path
 
 from backend.cli.app import ThreadLineApp
-from backend.cli.commands import RealConversationStore, StubConversationStore
+from backend.cli.commands import RealConversationStore, UnavailableStore
 
 # Logs must never print into the full-screen TUI, so they are written
 # to a file in the system temp directory instead of stderr.
@@ -59,13 +59,13 @@ def main() -> None:
     FLOW
         1. Try real boot: settings -> pool -> open + ping ->
            recover interrupted turns -> real store.
-        2. On any failure, stub store + boot warnings (app opens).
+        2. On any failure, unavailable store + boot warnings (app opens).
         3. app.run() blocks until /quit; pool closes after.
     """
-    # Defaults used if real boot fails: stub store, no pool/client.
+    # Defaults used if real boot fails: unavailable store, no pool/client.
     pool = None
     gemini_client = None
-    store: object = StubConversationStore()
+    store: object = UnavailableStore()
     warnings: list[str] = []
     model_id = "gemini-3.1-flash-lite"
     try:
@@ -93,7 +93,7 @@ def main() -> None:
 
         # Build the Gemini client with the saved /model choice so
         # the answering model matches the footer. No API key is
-        # degraded mode, not stub mode: real conversations still
+        # degraded mode, not unavailable mode: real conversations still
         # work, sending is blocked with a warning when
         # gemini_client is None.
         from backend.cli.app import _load_saved_model
@@ -113,8 +113,8 @@ def main() -> None:
         # Boot succeeded: real store backed by pool + Gemini client.
         store = RealConversationStore(pool, gemini_client)
     except Exception:
-        # Any boot failure: log it, close half-open pool, stub mode.
-        logger.exception("Database boot failed; stub mode.")
+        # Any boot failure: log it, close half-open pool, unavailable mode.
+        logger.exception("Database boot failed; unavailable mode.")
         if pool is not None:
             try:
                 close_pool(pool)
@@ -123,7 +123,7 @@ def main() -> None:
             pool = None
         warnings = [
             "Database unavailable — check DATABASE_URL in .env",
-            "Stub mode: conversations will not be saved",
+            "Conversations unavailable until the database is back",
         ]
     # Build and run the TUI; blocks until /quit or Ctrl+C twice.
     try:

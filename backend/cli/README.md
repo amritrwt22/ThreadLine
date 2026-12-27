@@ -247,8 +247,18 @@ Decisions locked:
   markdown throttled (~50ms), final render exact. UI still on
   stub `send_message` until next step.
 
-Pending in this slice: streaming into the markdown block,
-error display, `/model` client rebuild.
+- Step 4 (done): UI streaming + stub removal. `app.py`
+  send_message awaits `store.send_turn`, callback buffers chunks
+  and re-renders markdown throttled ~50ms (first chunk swaps
+  spinner for reply block), final render exact, head updated,
+  `⎿ Conversation summarized` when reported. Errors: pink status
+  only, partial reply stays, input always unlocked. Stub store,
+  stub seeds and stub reply deleted completely: database down =
+  UnavailableStore (empty lists, "Database unavailable" error on
+  create/send); missing API key = error on send, nothing saved
+  (check runs before T1, typed message not persisted either).
+
+Pending in this slice: `/model` client rebuild.
 
 ## Dependency order (bottom-up)
 

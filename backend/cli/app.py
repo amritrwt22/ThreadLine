@@ -39,11 +39,11 @@ INPUT ROUTING
       message to the active conversation. Plain messages can never
       create a conversation implicitly.
 
-CURRENT STATE: STUB DATA, REAL UI (Step 1)
-    Conversations/messages come from commands.StubConversationStore
-    and replies are one fixed stub string, shown after a brief
-    "thinking" pause with the input locked (the shape streaming
-    will take). No database pool or Gemini client yet.
+CURRENT STATE: REAL DATA, REAL CHAT (2026-12-27)
+    Conversations/messages come from commands.RealConversationStore
+    and replies stream live from Gemini via chat_service. Database
+    down at boot means UnavailableStore: empty lists plus error
+    messages, never fake data or fake replies.
 
 RELATION TO OTHER FILES
     - main.py instantiates ThreadLineApp and runs it.
@@ -68,7 +68,7 @@ from textual.widgets import Input, ListView, Static
 
 from backend.cli import commands
 from backend.llm.model_catalog import MODELS, ModelInfo, get_model
-from backend.cli.commands import StubConversationStore
+from backend.cli.commands import UnavailableStore
 from backend.cli.styles import APP_CSS, CLI_THEME
 from backend.cli.widgets import (
     ChatInput,
@@ -143,9 +143,9 @@ class ThreadLineApp(App):
 
     State owned here (and nowhere else):
         mode / previous_mode — current screen, where Esc returns.
-        store — the stub data store handed to commands.py.
+        store — data store handed to commands.py.
         current_conversation_id / _title — the active chat, if any.
-        _thinking — True while a (stub) reply is being generated;
+        _thinking — True while a reply is being generated;
                     the chat input is locked meanwhile.
     """
 
@@ -168,16 +168,16 @@ class ThreadLineApp(App):
     ) -> None:
         """
         IN
-            store: RealConversationStore normally; stub store when
+            store: RealConversationStore normally; unavailable store when
                    boot could not reach the database (main.py
                    decides) or in tests.
             model_id: model identifier shown in the header.
             cwd: directory shown in the header.
             boot_warnings: amber warning lines shown on landing
-                   when running in stub mode (Claude-style boot).
+                   when the database was unreachable at boot.
         """
         super().__init__()
-        self.store = store or StubConversationStore()
+        self.store = store or UnavailableStore()
         self.boot_warnings = boot_warnings or []
         self._confirm_delete = False
         # Double Ctrl+C quit: timestamp of first press + reset timer.
@@ -840,9 +840,9 @@ class ThreadLineApp(App):
         """
         Switch active model; persist; refresh footer.
 
-        Chat is still stub-wired, so no live client exists yet:
-        model_id is the state the wiring phase builds the
-        Gemini client from (GeminiLangChainClient model=...).
+        NOTE: client rebuild on switch lands later in Slice 5;
+        until then model_id/footer change immediately and the
+        boot client keeps answering.
         Input is locked during generation, so a switch can
         never cancel an in-flight request.
         """
@@ -965,16 +965,22 @@ class ThreadLineApp(App):
 
     async def send_message(self, text: str) -> None:
         """
-        Send one message; show "thinking", then the stub reply.
+        Send one message; stream the real reply into the transcript.
 
         IN
             text: the user's message, stripped and non-empty.
 
-        IMPORTANT
-            - Only reachable inside a conversation: plain messages
-              never create one implicitly (locked design).
-            - Input locks while thinking — the shape the real
-              streaming turn will take in the wiring phase.
+        FLOW
+            Mount user band + spinner, lock input, await
+            store.send_turn. Service calls on_text_chunk per
+            streamed chunk; callback buffers text and re-renders
+            markdown throttled to ~50ms, first chunk swaps spinner
+            for the reply block. Success: final exact render, head
+            updated, summarized notice if reported. Error: pink
+            status only, partial reply stays visible. Input always
+            unlocked at the end. No fake reply on any failure:
+            database down or missing API key returns an error and
+            nothing is saved.
         """
         if self.current_conversation_id is None:
             self.set_status("Start a conversation first.")
@@ -991,30 +997,47 @@ class ThreadLineApp(App):
         user_input = self.query_one("#user-input", ChatInput)
         user_input.disabled = True
 
-        def finish() -> None:
-            """Record the turn and swap thinking for the reply."""
-            message, turn = commands.cmd_send_message(
-                self.store, self.current_conversation_id, text
+        reply_block: MessageBlock | None = None
+        buffer = ""
+        last_render = 0.0
+
+        def on_text_chunk(chunk_text: str) -> None:
+            """Buffer streamed text; repaint markdown throttled."""
+            nonlocal reply_block, buffer, last_render
+            buffer += chunk_text
+            now = time.monotonic()
+            if reply_block is None:
+                thinking.remove()
+                reply_block = MessageBlock("assistant", buffer)
+                transcript.mount(reply_block)
+                last_render = now
+            elif now - last_render >= 0.05:
+                reply_block.update_content(buffer)
+                last_render = now
+            transcript.scroll_end(animate=False)
+
+        try:
+            result = await self.store.send_turn(
+                self.current_conversation_id,
+                self._expected_previous_turn_id,
+                text,
+                on_text_chunk,
             )
+        except Exception as exc:
             thinking.remove()
+            self.set_status(str(exc))
+            return
+        finally:
             self._thinking = False
             user_input.disabled = False
             user_input.focus()
-            if turn is None:
-                self.set_status(message)
-                return
-            _user_message, assistant_message = turn
-            self.run_worker(
-                self._append_reply(assistant_message["content"])
-            )
 
-        self.set_timer(0.6, finish)
-
-    async def _append_reply(self, content: str) -> None:
-        """Append the assistant's message block and scroll to it."""
-        transcript = self.query_one("#transcript", VerticalScroll)
-        await transcript.mount(MessageBlock("assistant", content))
-        await transcript.mount(SubLine("Stub reply · not saved"))
+        if reply_block is not None:
+            reply_block.update_content(buffer)
+        if result.get("turn_id") is not None:
+            self._expected_previous_turn_id = result["turn_id"]
+        if result.get("summarized"):
+            await transcript.mount(SubLine("Conversation summarized"))
         transcript.scroll_end(animate=False)
 
     async def _render_history(

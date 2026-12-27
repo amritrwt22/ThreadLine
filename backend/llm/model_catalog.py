@@ -53,8 +53,6 @@ MODELS: list[ModelInfo] = [
     ModelInfo("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", 15, 250_000, 1000),
     ModelInfo("gemini-3.6-flash", "Gemini 3.6 Flash", 5, 250_000, 20),
     ModelInfo("gemini-3.8-flash", "Gemini 3.8 Flash", 5, 250_000, 20),
-    ModelInfo("gemini-helium", "Gemini Helium", 5, 250_000, 20),
-    ModelInfo("gemini-4-hydrogen", "Gemini 4 Hydrogen", 5, 250_000, 20),
 ]
 
 

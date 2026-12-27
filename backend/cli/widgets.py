@@ -517,6 +517,18 @@ class MessageBlock(Vertical):
             self._content.append("> ", style=f"bold {ORANGE}")
             self._content.append(content)
 
+    def update_content(self, content: str) -> None:
+        """
+        Replace assistant markdown while a reply streams in.
+
+        IN
+            content: full text received so far (not just the
+                latest chunk); Markdown re-renders from it.
+        """
+        self._raw = content
+        if not self._is_user:
+            self.query_one(Markdown).update(content)
+
     def compose(self) -> ComposeResult:
         """User: literal text. Assistant: rendered markdown."""
         if self._is_user:
