@@ -46,7 +46,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 
-from backend.core.config import settings
+from backend.core.config import get_settings
 from backend.db.database import create_pool, open_pool, close_pool, get_connection
 from backend.llm.gemini_langchain_client import GeminiLangChainClient
 
@@ -70,6 +70,8 @@ async def lifespan(app: FastAPI):
     """
 
     # STARTUP
+    # Load settings from .env (database URL, Gemini key/model).
+    settings = get_settings()
     # Create an application-specific connection pool.
     # Store the pool in app.state so all routers can access the same pool through request.app.state.pool without importing it from main.py,
     # avoiding circular imports between main.py and router modules.
