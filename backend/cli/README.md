@@ -282,3 +282,4 @@ timeout, double Ctrl+C during generation.
   ordered by importance: new, list, model, home, rename, delete, quit.
 
 Command workflow fixes (2026-12-27): _db catches store/DB errors, pink status, stay on current screen, callers abort on None — no TUI crash on DB-down create/list/open/rename/delete/home. Row marker and streaming markdown updates guard against unmounted children (list highlight race, fast-reply race).
+Rename screen (2026-12-27): bare /rename opens title screen like /new, prefilled with current title, Enter saves, Esc cancels to chat. Inline /rename <title> still works.

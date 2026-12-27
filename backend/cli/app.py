@@ -104,6 +104,7 @@ FOOTERS = {
     "landing": ("", "/quit"),
     "list": ("↑↓ navigate  ·  Enter open  ·  Esc back", ""),
     "new": ("Esc cancel", ""),
+    "rename": ("Esc cancel", ""),
     # Chat: "/ commands" teaches the slash menu (rename/delete
     # live there); only the important commands stay in footer.
     "chat": ("/ commands  ·  /home   /new   /list   /model   /quit", ""),
@@ -273,6 +274,19 @@ class ThreadLineApp(App):
                     "Enter ↵  to create", classes="enter-hint"
                 )
 
+            # Screen 3b: /rename title entry (like /new).
+            with Vertical(id="body-rename", classes="body hidden"):
+                yield Static("Rename conversation", classes="heading")
+                yield Static("New title", classes="subheading")
+                yield Input(
+                    placeholder="Conversation title…",
+                    id="rename-title",
+                    classes="title-input",
+                )
+                yield Static(
+                    "Enter ↵  to rename", classes="enter-hint"
+                )
+
             # Screen 4: active chat — Claude-style transcript.
             with Vertical(id="body-chat", classes="body hidden"):
                 yield VerticalScroll(id="transcript")
@@ -338,11 +352,11 @@ class ThreadLineApp(App):
               every screen, landing included.
             - Focus lands on the screen's primary control.
         """
-        if mode in ("list", "new") and self.mode in ("landing", "chat"):
+        if mode in ("list", "new", "rename") and self.mode in ("landing", "chat"):
             self.previous_mode = self.mode
         self.mode = mode
 
-        for name in ("landing", "list", "new", "chat"):
+        for name in ("landing", "list", "new", "rename", "chat"):
             self.query_one(f"#body-{name}").set_class(
                 name != mode, "hidden"
             )
@@ -363,6 +377,11 @@ class ThreadLineApp(App):
         elif mode == "new":
             title_input = self.query_one("#new-title", Input)
             title_input.value = ""
+            title_input.focus()
+        elif mode == "rename":
+            title_input = self.query_one("#rename-title", Input)
+            title_input.value = self.current_conversation_title or ""
+            title_input.cursor_position = len(title_input.value)
             title_input.focus()
         else:  # chat
             user_input = self.query_one("#user-input", ChatInput)
@@ -423,7 +442,7 @@ class ThreadLineApp(App):
         """
         Esc: leave list/new; on landing, back to the title box.
         """
-        if self.mode in ("list", "new"):
+        if self.mode in ("list", "new", "rename"):
             self.show_mode(self.previous_mode)
         elif self.mode == "landing":
             self._set_landing_selection(-1)
@@ -612,22 +631,16 @@ class ThreadLineApp(App):
                     self.run_worker(self._switch_model(info))
                 else:
                     # Enter runs the highlighted command, not the
-                    # partial text typed so far. /rename needs a
-                    # title, so it completes and waits for typing.
+                    # partial text typed so far. Bare /rename opens
+                    # the rename title screen (like /new).
                     chosen = self._menu_items[self._menu_selected][0]
                     self._close_menu()
-                    if chosen == "/rename":
-                        user_input.value = "/rename "
-                        user_input.cursor_position = len(
-                            user_input.value
+                    user_input.value = ""
+                    self.run_worker(
+                        self.on_input_submitted(
+                            Input.Submitted(user_input, chosen)
                         )
-                    else:
-                        user_input.value = ""
-                        self.run_worker(
-                            self.on_input_submitted(
-                                Input.Submitted(user_input, chosen)
-                            )
-                        )
+                    )
             elif event.key == "tab" and not self._model_picker:
                 event.prevent_default(); event.stop()
                 user_input.value = self._menu_items[
@@ -739,6 +752,14 @@ class ThreadLineApp(App):
                 await self.open_list()
             return
 
+        if event.input.id == "rename-title":
+            if not text:
+                self.set_status("Give it a title first.")
+                event.input.focus()
+                return
+            await self._rename_current(text)
+            return
+
         if event.input.id in ("landing-title", "new-title"):
             if not text:
                 self.set_status("Give it a title first.")
@@ -770,29 +791,12 @@ class ThreadLineApp(App):
                     return
             self.set_status("Delete cancelled.")
             return
-        if command.startswith("/rename"):
+        if command == "/rename":
+            self.show_mode("rename")
+            return
+        if command.startswith("/rename "):
             title = text[len("/rename"):].strip()
-            if not title:
-                self.set_status("Usage: /rename <new title>")
-                return
-            result = await self._db(
-                commands.cmd_rename_conversation, self.store,
-                self.current_conversation_id, title,
-            )
-            if result is None:
-                return
-            message, conversation = result
-            if conversation is not None:
-                self.current_conversation_title = title
-                self.show_mode("chat")
-                transcript = self.query_one(
-                    "#transcript", VerticalScroll
-                )
-                await transcript.mount(
-                    SubLine(f"Renamed to '{title}'")
-                )
-            else:
-                self.set_status(message)
+            await self._rename_current(title)
             return
         if command == "/model":
             self._open_model_picker()
@@ -831,6 +835,28 @@ class ThreadLineApp(App):
             )
         else:
             await self.send_message(text)
+
+    async def _rename_current(self, title: str) -> None:
+        """Rename open conversation; back to chat with sub-line."""
+        result = await self._db(
+            commands.cmd_rename_conversation, self.store,
+            self.current_conversation_id, title,
+        )
+        if result is None:
+            return
+        message, conversation = result
+        if conversation is not None:
+            self.current_conversation_title = title
+            self.show_mode("chat")
+            transcript = self.query_one(
+                "#transcript", VerticalScroll
+            )
+            await transcript.mount(
+                SubLine(f"Renamed to '{title}'")
+            )
+            transcript.scroll_end(animate=False)
+        else:
+            self.set_status(message)
 
     # -- Model picker (/model) -------------------------------------
 
