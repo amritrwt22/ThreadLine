@@ -203,6 +203,35 @@ history read. Messaging still stub, not saved.
   an in-flight request. Chat still stub: model_id is the state
   the wiring phase builds the Gemini client from.
 
+## Slice 5 — Chat turn wiring (2026-12-27, in progress)
+
+Goal: replace the stub reply with real turns through
+`chat_service.start_chat_turn` (T1 accept, stream via
+`on_text_chunk`, T2/T3 persist, summarization trigger).
+
+Decisions locked:
+- HTTP/SSE stubs (`stream_chat_turn`, `stop_chat_turn`) deleted;
+  CLI calls services directly in-process. Future pause button =
+  cancel the generation task; `CancelledError` T3 handling
+  already exists in `_run_chat_turn`.
+- Startup recovery implemented: assistant rows left `streaming`
+  by a crashed run are marked `failed` at boot, backed by partial
+  index `idx_messages_streaming`.
+- Step 1 (done): Gemini client built at boot in `main.py` with the
+  saved `/model` choice, passed to the store as `gemini_client`.
+- No API key = degraded mode, not stub mode: real conversations
+  readable/writable; sending blocked with amber warning,
+  no stub reply, nothing saved.
+  Pool decides real vs stub; key only decides sending.
+- Dead database falls back to stub mode fast (3s pool timeout).
+- `/model` switch must rebuild the client (model is baked into
+  the LangChain object); lands later in this slice, before the
+  slice is committed as complete.
+
+Pending in this slice: store -> service call, conversation head
+tracking (`expected_previous_turn_id`), streaming into the
+markdown block, error display, `/model` client rebuild.
+
 ## Dependency order (bottom-up)
 
 1. `styles.py` — no project imports.

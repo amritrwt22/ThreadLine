@@ -73,6 +73,10 @@ def create_pool(settings: Settings) -> ConnectionPool:
         min_size=1,
         max_size=5,
         open=False,
+        # Fail fast at boot when the database is down, so the CLI
+        # falls back to stub mode in seconds instead of hanging
+        # on the pool's long default timeout.
+        timeout=3.0,
     )
 
 

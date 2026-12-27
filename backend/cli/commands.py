@@ -279,6 +279,10 @@ class StubConversationStore:
 # REAL STORE (PostgreSQL via conversation_service)
 # -----------------------------------------------------------------------------
 
+class NoGeminiClientError(RuntimeError):
+    """Sending attempted with no Gemini client (no API key)."""
+
+
 class RealConversationStore:
     """
     Real conversation data through the backend service layer.
@@ -299,13 +303,18 @@ class RealConversationStore:
           is written to the database yet.
     """
 
-    def __init__(self, pool: Any) -> None:
+    def __init__(self, pool: Any, gemini_client: Any = None) -> None:
         """
         IN
             pool: open psycopg ConnectionPool (owned by main.py,
                   which also closes it on exit).
+            gemini_client: GeminiLangChainClient built at boot with
+                  the saved /model choice, or None when no API key
+                  is configured (degraded mode: sending blocked,
+                  conversations still readable). Owned by main.py.
         """
         self._pool = pool
+        self.gemini_client = gemini_client
 
     def list_conversations(self, limit: int = 50) -> list[dict[str, Any]]:
         """Active conversations, last activity (updated_at) first."""
@@ -373,6 +382,13 @@ class RealConversationStore:
         """
         if self.get_conversation(conversation_id) is None:
             return None
+        if self.gemini_client is None:
+            # Degraded mode: no API key, so no reply can be
+            # generated. Block here instead of faking a stub reply;
+            # nothing is saved.
+            raise NoGeminiClientError(
+                "GEMINI_API_KEY not set — add it to .env to send messages"
+            )
         now = datetime.now(timezone.utc)
         user = {"id": 0, "conversation_id": conversation_id,
                 "turn_id": None, "role": "user",
@@ -492,7 +508,10 @@ def cmd_send_message(
           which streams chunks; app.py will then render incrementally
           instead of receiving the finished assistant message here.
     """
-    turn = store.send_message(conversation_id, user_content)
+    try:
+        turn = store.send_message(conversation_id, user_content)
+    except NoGeminiClientError as exc:
+        return str(exc), None
     if turn is None:
         return f"Conversation {conversation_id} not found.", None
     return "Message sent.", turn

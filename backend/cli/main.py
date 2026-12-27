@@ -62,8 +62,9 @@ def main() -> None:
         2. On any failure, stub store + boot warnings (app opens).
         3. app.run() blocks until /quit; pool closes after.
     """
-    # Defaults used if real boot fails: stub store, no pool.
+    # Defaults used if real boot fails: stub store, no pool/client.
     pool = None
+    gemini_client = None
     store: object = StubConversationStore()
     warnings: list[str] = []
     model_id = "gemini-3.1-flash-lite"
@@ -89,8 +90,28 @@ def main() -> None:
         )
 
         recover_interrupted_chat_turns(pool)
-        # Boot succeeded: real store backed by the pool.
-        store = RealConversationStore(pool)
+
+        # Build the Gemini client with the saved /model choice so
+        # the answering model matches the footer. No API key is
+        # degraded mode, not stub mode: real conversations still
+        # work, sending is blocked with a warning when
+        # gemini_client is None.
+        from backend.cli.app import _load_saved_model
+        from backend.llm.gemini_langchain_client import (
+            GeminiLangChainClient,
+        )
+
+        try:
+            gemini_client = GeminiLangChainClient(
+                settings, model=_load_saved_model()
+            )
+        except ValueError:
+            logger.warning("GEMINI_API_KEY not set; degraded mode.")
+            warnings = [
+                "GEMINI_API_KEY not set — add it to .env",
+            ]
+        # Boot succeeded: real store backed by pool + Gemini client.
+        store = RealConversationStore(pool, gemini_client)
     except Exception:
         # Any boot failure: log it, close half-open pool, stub mode.
         logger.exception("Database boot failed; stub mode.")
@@ -117,7 +138,14 @@ def main() -> None:
         logger.exception("Unhandled error while running ThreadLine CLI.")
         sys.exit(1)
     finally:
-        # Always release database connections on exit.
+        # Always release the Gemini client and database pool on exit.
+        if gemini_client is not None:
+            import asyncio
+
+            try:
+                asyncio.run(gemini_client.aclose())
+            except Exception:
+                pass
         if pool is not None:
             from backend.db.database import close_pool
             close_pool(pool)
