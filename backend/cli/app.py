@@ -191,6 +191,13 @@ class ThreadLineApp(App):
         self.mode = "landing"
         self.previous_mode = "landing"
         self.current_conversation_id: int | None = None
+        # Head of the open conversation: latest accepted turn id,
+        # or None for a new/empty conversation. Copied from the DB
+        # row on open; sent to start_chat_turn as
+        # expected_previous_turn_id so a stale view is rejected.
+        # RAM only, one open conversation at a time; the DB column
+        # latest_turn_id is the source of truth across restarts.
+        self._expected_previous_turn_id: int | None = None
         self.current_conversation_title: str | None = None
         self._thinking = False
         # Landing keyboard selection: -1 = title box, 0..n-1 =
@@ -923,6 +930,11 @@ class ThreadLineApp(App):
             return
         self.current_conversation_id = conversation["id"]
         self.current_conversation_title = conversation["title"]
+        # Remember the conversation head from the DB row just
+        # fetched; no extra query needed.
+        self._expected_previous_turn_id = conversation.get(
+            "latest_turn_id"
+        )
         history = await self._db(
             commands.cmd_fetch_history, self.store,
             conversation["id"],
@@ -942,6 +954,8 @@ class ThreadLineApp(App):
         )
         self.current_conversation_id = conversation["id"]
         self.current_conversation_title = conversation["title"]
+        # New conversation has no turns yet, so head is None.
+        self._expected_previous_turn_id = None
         await self._render_history([])
         self.show_mode("chat")
 

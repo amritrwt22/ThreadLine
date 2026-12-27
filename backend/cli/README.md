@@ -228,8 +228,17 @@ Decisions locked:
   the LangChain object); lands later in this slice, before the
   slice is committed as complete.
 
-Pending in this slice: store -> service call, conversation head
-tracking (`expected_previous_turn_id`), streaming into the
+- Step 2 (done): conversation head tracking. App keeps one RAM
+  variable `_expected_previous_turn_id` for the open conversation
+  only: copied from the DB row's `latest_turn_id` when opening a
+  conversation, `None` when creating one (no turns yet). Nothing
+  is saved to disk by the frontend; reopening re-reads the DB
+  column, which is the source of truth. Sending will pass this
+  as `expected_previous_turn_id` so a stale view (same
+  conversation advanced elsewhere) is rejected by the service
+  instead of corrupting turn order.
+
+Pending in this slice: store -> service call, streaming into the
 markdown block, error display, `/model` client rebuild.
 
 ## Dependency order (bottom-up)
