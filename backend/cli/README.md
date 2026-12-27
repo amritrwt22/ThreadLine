@@ -238,8 +238,17 @@ Decisions locked:
   conversation advanced elsewhere) is rejected by the service
   instead of corrupting turn order.
 
-Pending in this slice: store -> service call, streaming into the
-markdown block, error display, `/model` client rebuild.
+- Step 3 (done): `RealConversationStore.send_turn` in
+  `commands.py` bridges UI to `chat_service.start_chat_turn`,
+  forwarding pool + gemini_client and the `on_text_chunk`
+  callback. Streaming: Gemini sends chunks over an open
+  connection, service accumulates full text for DB save and
+  calls the callback per chunk; app.py will append + re-render
+  markdown throttled (~50ms), final render exact. UI still on
+  stub `send_message` until next step.
+
+Pending in this slice: streaming into the markdown block,
+error display, `/model` client rebuild.
 
 ## Dependency order (bottom-up)
 

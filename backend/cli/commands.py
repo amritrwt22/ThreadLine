@@ -397,6 +397,54 @@ class RealConversationStore:
         assistant = dict(user, role="assistant", content=STUB_REPLY)
         return user, assistant
 
+    async def send_turn(
+        self,
+        conversation_id: int,
+        expected_previous_turn_id: int | None,
+        user_content: str,
+        on_text_chunk,
+    ) -> dict[str, Any]:
+        """
+        Run one real chat turn through chat_service.start_chat_turn.
+
+        INTENT
+            Bridge between UI and service: store owns pool and
+            gemini_client, app.py owns rendering. Service streams
+            chunks by calling on_text_chunk(chunk_text) as Gemini
+            generates; app.py appends and re-renders (throttled).
+
+        IN
+            conversation_id: open conversation, already created
+                (title-first flow, so never None here).
+            expected_previous_turn_id: head tracked by app.py;
+                service rejects the turn if DB head moved.
+            user_content: message text.
+            on_text_chunk: callback receiving each text chunk.
+
+        OUT
+            {conversation_id, user_message_id,
+             assistant_message_id, turn_id, summarized}
+
+        RAISES
+            NoGeminiClientError in degraded mode (nothing saved).
+            Chat service errors (stale/busy/not found/generation
+            failure) propagate; app.py decides display.
+        """
+        if self.gemini_client is None:
+            raise NoGeminiClientError(
+                "GEMINI_API_KEY not set — add it to .env to send messages"
+            )
+        from backend.services.chat_service import start_chat_turn
+
+        return await start_chat_turn(
+            self._pool,
+            conversation_id,
+            expected_previous_turn_id,
+            user_content,
+            self.gemini_client,
+            on_text_chunk,
+        )
+
 
 # -----------------------------------------------------------------------------
 # COMMAND CONTROLLERS
