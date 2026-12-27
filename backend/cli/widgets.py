@@ -414,9 +414,9 @@ class RecentRow(Horizontal):
             selected: True when landing keyboard focus is here.
         """
         self.set_class(selected, "selected")
-        self.query_one(".recent-marker", Static).update(
-            ">" if selected else " "
-        )
+        markers = self.query(".recent-marker")
+        if markers:
+            markers.first(Static).update(">" if selected else " ")
 
 
 class ViewAllLink(Static):
@@ -489,9 +489,11 @@ class ConversationItem(ListItem):
         IN
             highlighted: True when this is the selected row.
         """
-        self.query_one(".row-marker", Static).update(
-            "›" if highlighted else " "
-        )
+        markers = self.query(".row-marker")
+        if markers:
+            markers.first(Static).update(
+                "›" if highlighted else " "
+            )
 
 
 # -----------------------------------------------------------------------------
@@ -536,7 +538,11 @@ class MessageBlock(Vertical):
         """
         self._raw = content
         if not self._is_user:
-            self.query_one(Markdown).update(content)
+            # Fast reply may finish before compose mounts the
+            # Markdown child; compose reads _raw, so skip safely.
+            blocks = self.query(Markdown)
+            if blocks:
+                blocks.first(Markdown).update(content)
 
     def compose(self) -> ComposeResult:
         """User: literal text. Assistant: rendered markdown."""

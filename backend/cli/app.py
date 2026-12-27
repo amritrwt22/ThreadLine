@@ -305,6 +305,11 @@ class ThreadLineApp(App):
         loading.remove_class("hidden")
         try:
             return await asyncio.to_thread(fn, *args)
+        except Exception as exc:
+            # DB down / store error: pink status, stay on screen,
+            # never crash the TUI. Callers check for None.
+            self.set_status(str(exc))
+            return None
         finally:
             loading.add_class("hidden")
 
@@ -470,9 +475,12 @@ class ThreadLineApp(App):
         With no conversations yet, the Recent section and the
         view-all link hide — only the title box remains.
         """
-        _message, conversations = await self._db(
+        result = await self._db(
             commands.cmd_list_conversations, self.store
         )
+        if result is None:
+            return
+        _message, conversations = result
         recent = conversations[:RECENT_LIMIT]
         self._recent_ids = [c["id"] for c in recent]
         container = self.query_one("#recent-rows", Vertical)
@@ -748,10 +756,13 @@ class ThreadLineApp(App):
         if self._confirm_delete:
             self._confirm_delete = False
             if command in ("y", "yes"):
-                _msg, deleted = await self._db(
+                result = await self._db(
                     commands.cmd_delete_conversation, self.store,
                     self.current_conversation_id,
                 )
+                if result is None:
+                    return
+                _msg, deleted = result
                 if deleted:
                     self.current_conversation_id = None
                     await self._refresh_recent()
@@ -764,10 +775,13 @@ class ThreadLineApp(App):
             if not title:
                 self.set_status("Usage: /rename <new title>")
                 return
-            message, conversation = await self._db(
+            result = await self._db(
                 commands.cmd_rename_conversation, self.store,
                 self.current_conversation_id, title,
             )
+            if result is None:
+                return
+            message, conversation = result
             if conversation is not None:
                 self.current_conversation_title = title
                 self.show_mode("chat")
@@ -870,9 +884,12 @@ class ThreadLineApp(App):
         Rows rebuild on every open so new conversations and
         updated relative times always show.
         """
-        message, conversations = await self._db(
+        result = await self._db(
             commands.cmd_list_conversations, self.store
         )
+        if result is None:
+            return
+        message, conversations = result
         list_view = self.query_one("#conversation-list", ListView)
         await list_view.clear()
         for conversation in conversations:
@@ -923,10 +940,13 @@ class ThreadLineApp(App):
         IN
             conversation_id: id from a recent row or list row.
         """
-        message, conversation = await self._db(
+        result = await self._db(
             commands.cmd_select_conversation, self.store,
             conversation_id,
         )
+        if result is None:
+            return
+        message, conversation = result
         if conversation is None:
             self.set_status(message)
             return
@@ -941,6 +961,8 @@ class ThreadLineApp(App):
             commands.cmd_fetch_history, self.store,
             conversation["id"],
         )
+        if history is None:
+            return
         await self._render_history(history)
         self.show_mode("chat")
 
@@ -951,9 +973,12 @@ class ThreadLineApp(App):
         IN
             title: non-empty title (empty is rejected earlier).
         """
-        _message, conversation = await self._db(
+        result = await self._db(
             commands.cmd_create_conversation, self.store, title
         )
+        if result is None:
+            return
+        _message, conversation = result
         self.current_conversation_id = conversation["id"]
         self.current_conversation_title = conversation["title"]
         # New conversation has no turns yet, so head is None.
@@ -985,10 +1010,13 @@ class ThreadLineApp(App):
         if self.current_conversation_id is None:
             return
         try:
-            _message, conversation = await self._db(
+            result = await self._db(
                 commands.cmd_select_conversation, self.store,
                 self.current_conversation_id,
             )
+            if result is None:
+                return
+            _message, conversation = result
         except Exception:
             return
         if conversation is not None:

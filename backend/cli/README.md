@@ -280,3 +280,5 @@ timeout, double Ctrl+C during generation.
 
 - Chat footer shows `/home /new /list /model /quit`; slash menu
   ordered by importance: new, list, model, home, rename, delete, quit.
+
+Command workflow fixes (2026-12-27): _db catches store/DB errors, pink status, stay on current screen, callers abort on None — no TUI crash on DB-down create/list/open/rename/delete/home. Row marker and streaming markdown updates guard against unmounted children (list highlight race, fast-reply race).
