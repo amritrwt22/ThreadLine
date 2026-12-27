@@ -1383,3 +1383,35 @@ def has_active_assistant_generation(
         row = cur.fetchone()
 
         return row[0]
+
+# -----------------------------------------------------------------------------
+# RECOVER INTERRUPTED GENERATIONS
+# -----------------------------------------------------------------------------
+
+def mark_streaming_assistant_messages_failed(conn: Connection) -> int:
+    """
+    Mark every assistant message still in the streaming state as failed.
+
+    INTENT
+        Startup recovery after a crash: a streaming row with no live
+        process generating it would block its conversation forever via
+        the busy check, so it is closed out as failed.
+
+    IN
+        conn
+            Connection, caller-owned connection and transaction.
+
+    OUT
+        int, number of assistant messages marked failed.
+    """
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE messages
+            SET status = 'failed'
+            WHERE role = 'assistant'
+              AND status = 'streaming'
+            """
+        )
+        return cur.rowcount

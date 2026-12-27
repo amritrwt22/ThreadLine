@@ -13,9 +13,9 @@ PUBLIC FUNCTIONS
         to receive text as it is generated. Returns the persisted turn IDs
         after successful completion.
 
-    stream_chat_turn(), stop_chat_turn(), recover_interrupted_chat_turns()
-        Reserved for later HTTP/SSE and process-recovery work; they are
-        not part of the current direct terminal flow.
+    recover_interrupted_chat_turns()
+        Startup recovery: marks assistant rows left streaming by a
+        crashed process as failed so conversations stay usable.
 
 INTERNAL FUNCTIONS
 
@@ -57,15 +57,15 @@ DESIGN BOUNDARIES
     - Uses GeminiLangChainClient rather than accessing LangChain's model
       instance directly.
     - Delegates context retrieval and prompt formatting to existing helpers.
-    - Does not yet implement HTTP/SSE subscriber management or automatic
-      summarization.
+    - Does not implement HTTP/SSE subscriber management; the CLI calls
+      this service directly in-process.
 """
 
 import asyncio
 import logging
 
-from collections.abc import AsyncIterator, Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from langchain_core.messages import BaseMessage
 from psycopg_pool import ConnectionPool
@@ -81,6 +81,7 @@ from backend.db.repositories.conversation_repository import (
 )
 from backend.db.repositories.message_repository import (
     has_active_assistant_generation,
+    mark_streaming_assistant_messages_failed,
 )
 from backend.services.chat.turn_persistence import (
     create_chat_turn_messages, 
@@ -88,9 +89,6 @@ from backend.services.chat.turn_persistence import (
     persist_completed_chat_turn)
 
 
-
-if TYPE_CHECKING:
-    from backend.services.chat.stream_manager import ChatGenerationManager
 
 
 logger = logging.getLogger(__name__)
@@ -553,83 +551,6 @@ async def _run_chat_turn(
         return False
 
 
-def stream_chat_turn(
-    generation_manager: "ChatGenerationManager",
-    assistant_message_id: int,
-    after_event_id: int = 0,
-) -> AsyncIterator[dict[str, Any]]:
-    """
-    Subscribe to the events generated for a chat turn.
-
-    IN
-        generation_manager
-            ChatGenerationManager, manager holding generation state
-            and buffered response events.
-
-        assistant_message_id
-            int, ID identifying the assistant generation.
-
-        after_event_id
-            int, ID of the last event already received by the subscriber.
-            Defaults to zero for a new subscription.
-
-    OUT
-        AsyncIterator[dict], an asynchronous iterator of generation events.
-
-        Events may represent:
-            - Generated response chunks.
-            - Successful generation completion.
-            - Generation failure.
-            - Explicit generation cancellation.
-
-    IMPORTANT
-        - Delegates event subscription to stream_manager.py.
-        - Allows a subscriber to receive buffered events after reconnecting.
-        - Does not start a new generation.
-        - Does not access PostgreSQL or Gemini.
-        - Does not own the background task.
-        - Subscriber disconnection must not cancel generation.
-
-    FLOW
-        1. Subscribe using assistant_message_id.
-        2. Resume from after_event_id.
-        3. Yield available buffered and newly generated events.
-        4. Stop when a terminal generation event is received.
-    """
-
-    ...
-
-
-async def stop_chat_turn(
-    generation_manager: "ChatGenerationManager",
-    assistant_message_id: int,
-) -> bool:
-    """
-    Explicitly cancel an active chat response generation.
-
-    IN
-        generation_manager
-            ChatGenerationManager, manager tracking active generation tasks.
-
-        assistant_message_id
-            int, ID identifying the assistant generation to cancel.
-
-    OUT
-        bool indicating whether an active generation was found
-        and cancellation was requested.
-
-    IMPORTANT
-        - Delegates cancellation to stream_manager.py.
-        - Does not directly manipulate the asyncio task.
-        - Does not directly update PostgreSQL.
-        - The cancellation handler inside _run_chat_turn() is responsible
-          for preserving partial content and executing T3.
-        - Disconnecting an SSE subscriber must never call this function.
-    """
-
-    ...
-
-
 def recover_interrupted_chat_turns(
     pool: ConnectionPool,
 ) -> int:
@@ -664,7 +585,14 @@ def recover_interrupted_chat_turns(
         5. Return the number of recovered messages.
     """
 
-    ...
+    with pool.connection() as conn:
+        with conn.transaction():
+            recovered = mark_streaming_assistant_messages_failed(conn)
+    if recovered:
+        logger.warning(
+            "Recovered %d interrupted assistant message(s).", recovered
+        )
+    return recovered
 
 
 # ---------------------------------------------------------------------------

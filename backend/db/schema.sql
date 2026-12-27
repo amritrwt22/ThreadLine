@@ -167,6 +167,13 @@ CREATE TABLE messages (
 CREATE INDEX idx_messages_conversation_id
 ON messages (conversation_id, id);
 
+-- Partial index: only streaming assistant rows are indexed (usually zero
+-- or one), so startup recovery finds interrupted generations without
+-- scanning the whole messages table.
+CREATE INDEX idx_messages_streaming
+ON messages (id)
+WHERE role = 'assistant' AND status = 'streaming';
+
 
 -- One current rolling summary per conversation, covering older messages so we
 -- don't resend the whole thread on every request and blow the token budget.

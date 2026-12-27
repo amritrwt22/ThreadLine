@@ -13,8 +13,14 @@ RUN IT (from the repository root)
 RESPONSIBILITIES
     - Configure logging so log output can never corrupt the TUI:
       records go to a temp file, never to the terminal.
+    - Boot the backend: load settings, open the PostgreSQL pool,
+      ping the database, and recover interrupted generations
+      (assistant rows left streaming by a crashed run are marked
+      failed, so their conversations are not blocked forever).
+    - Pick the store: RealConversationStore when boot succeeds,
+      StubConversationStore with warnings when it does not.
     - Instantiate ThreadLineApp and start its event loop.
-    - Exit cleanly on Ctrl+C at the process level.
+    - Exit cleanly on Ctrl+C at the process level; close the pool.
 
 RELATION TO OTHER FILES
     - app.py: ThreadLineApp, the whole UI.
@@ -51,10 +57,12 @@ def main() -> None:
     Bootstrap and run the ThreadLine TUI.
 
     FLOW
-        1. Try real boot: settings -> pool -> open + ping.
+        1. Try real boot: settings -> pool -> open + ping ->
+           recover interrupted turns -> real store.
         2. On any failure, stub store + boot warnings (app opens).
         3. app.run() blocks until /quit; pool closes after.
     """
+    # Defaults used if real boot fails: stub store, no pool.
     pool = None
     store: object = StubConversationStore()
     warnings: list[str] = []
@@ -63,14 +71,28 @@ def main() -> None:
         from backend.core.config import get_settings
         from backend.db.database import close_pool, create_pool, open_pool
 
+        # Load .env settings (database URL, model, API key).
         settings = get_settings()
         model_id = settings.GEMINI_MODEL
+        # Create and open the PostgreSQL connection pool.
         pool = create_pool(settings)
         open_pool(pool)
+        # Ping the database so a dead DB fails here, not mid-chat.
         with pool.connection() as conn:
             conn.execute("SELECT 1")
+        # Startup recovery: a previous run may have died mid-reply,
+        # leaving assistant rows stuck in 'streaming'. Mark them
+        # failed now, before the UI opens, or the busy check would
+        # block those conversations forever.
+        from backend.services.chat_service import (
+            recover_interrupted_chat_turns,
+        )
+
+        recover_interrupted_chat_turns(pool)
+        # Boot succeeded: real store backed by the pool.
         store = RealConversationStore(pool)
     except Exception:
+        # Any boot failure: log it, close half-open pool, stub mode.
         logger.exception("Database boot failed; stub mode.")
         if pool is not None:
             try:
@@ -82,6 +104,7 @@ def main() -> None:
             "Database unavailable — check DATABASE_URL in .env",
             "Stub mode: conversations will not be saved",
         ]
+    # Build and run the TUI; blocks until /quit or Ctrl+C twice.
     try:
         app = ThreadLineApp(
             store=store, model_id=model_id, boot_warnings=warnings
@@ -90,9 +113,11 @@ def main() -> None:
     except KeyboardInterrupt:
         sys.exit(0)
     except Exception:
+        # Unexpected crash: log full traceback, exit non-zero.
         logger.exception("Unhandled error while running ThreadLine CLI.")
         sys.exit(1)
     finally:
+        # Always release database connections on exit.
         if pool is not None:
             from backend.db.database import close_pool
             close_pool(pool)
