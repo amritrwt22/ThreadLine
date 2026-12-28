@@ -283,3 +283,55 @@ timeout, double Ctrl+C during generation.
 
 Command workflow fixes (2026-12-27): _db catches store/DB errors, pink status, stay on current screen, callers abort on None — no TUI crash on DB-down create/list/open/rename/delete/home. Row marker and streaming markdown updates guard against unmounted children (list highlight race, fast-reply race).
 Rename screen (2026-12-27): bare /rename opens title screen like /new, prefilled with current title, Enter saves, Esc cancels to chat. Inline /rename <title> still works.
+
+## Generation worker + timeout (decided and implemented 2026-12-28)
+
+### Problem
+`on_input_submitted` awaits `send_message`, which awaits
+`store.send_turn(...)` inside the handler. While generation runs, Ctrl+C
+events queue behind that handler: first press shows no pink hint, second
+press does not quit until generation ends. There is also no app-level
+timeout: `GEMINI_TIMEOUT_SECONDS=60` is an HTTP client timeout and did not
+kill a stalled stream (172s+ hang observed). Lite replies are instant,
+Flash is slow but streams, so a plain total deadline would kill legit
+long replies.
+
+### Decisions (Amrit approved 2026-12-28)
+1. Generation runs as a worker task, not inside the submit handler.
+   `on_input_submitted` calls `send_message(text)`, which mounts the user
+   band + spinner, locks input, starts
+   `self._generation_worker = self.run_worker(self._generate(text))`,
+   and returns immediately. Handler done, event queue free.
+2. New `_generate(text)` holds today's streaming logic unchanged:
+   `on_text_chunk` callback with 50ms-throttled markdown repaint, success
+   final render + head update + summarized notice, error resync, input
+   unlock in `finally`. Worker = asyncio task on the same UI thread and
+   same event loop, not a thread. While it awaits network chunks,
+   Textual processes keys between chunks.
+3. First Ctrl+C during generation: `action_interrupt` runs instantly,
+   pink ":: Press Ctrl+C again to quit" hint shows. Single press never
+   stops the reply (locked no-stop rule).
+4. Second Ctrl+C within 2s: cancel the worker task, then exit.
+   Cancellation raises `CancelledError` inside generation;
+   `backend/services/chat_service.py` already catches it, T3 persists
+   failed + partial content, re-raises. Worker `finally` unlocks input.
+   Exit waits briefly for the T3 write; startup recovery next boot is
+   the backup if the process dies first.
+5. Timeout, two limits:
+   - Stall: kill generation if no chunk arrives for 30 seconds.
+     Every chunk resets the stall timer, so a slow-but-streaming Flash
+     reply is never killed by this limit.
+   - Total cap: kill generation at 180 seconds regardless of chunks.
+   Timeout uses the same cancellation path as double Ctrl+C (T3 failed +
+   partial kept), then shows an error and unlocks input. Timeout does
+   not quit the app. Implementation: wrap `send_turn` with
+   `asyncio.timeout` for the total cap and track last-chunk time for
+   the stall limit (exact mechanism chosen at coding time, behaviour
+   above is the contract).
+
+### Flow after change
+Enter → band + spinner + input locked → worker task starts, handler
+returns → chunks stream, keys still process → success: final render,
+head updated, unlock. Failure/timeout: T3 failed + partial, resync head,
+error shown, unlock, app stays open. Double Ctrl+C: cancel worker, T3
+failed + partial, exit.

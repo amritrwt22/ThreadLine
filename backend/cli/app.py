@@ -113,6 +113,11 @@ FOOTERS = {
 # How many recent conversations the landing page shows.
 RECENT_LIMIT = 3
 
+# Generation timeouts (decided 2026-12-28): kill if no chunk
+# for 30s (stall), or at 180s total regardless of chunks.
+GENERATION_STALL_SECONDS = 30.0
+GENERATION_TOTAL_SECONDS = 180.0
+
 # Default model label for the header. In the wiring phase this
 # comes from Settings.GEMINI_MODEL; the format is identical.
 DEFAULT_MODEL_ID = "gemini-3.1-flash-lite"
@@ -203,6 +208,9 @@ class ThreadLineApp(App):
         self._expected_previous_turn_id: int | None = None
         self.current_conversation_title: str | None = None
         self._thinking = False
+        # Generation worker task while a reply streams; double
+        # Ctrl+C cancels it (T3 failed + partial) then exits.
+        self._generation_worker: Any = None
         # Landing keyboard selection: -1 = title box, 0..n-1 =
         # recent rows, n = view-all link.
         self._landing_selection = -1
@@ -465,7 +473,14 @@ class ThreadLineApp(App):
             self._last_ctrl_c is not None
             and now - self._last_ctrl_c <= 2.0
         ):
-            self.exit()
+            worker = self._generation_worker
+            if worker is not None and worker.is_running:
+                # Cancel generation first so service T3 persists
+                # failed + partial, then exit after a brief wait.
+                worker.cancel()
+                self.set_timer(0.5, self.exit)
+            else:
+                self.exit()
             return
         self._last_ctrl_c = now
         self.set_status(
@@ -1052,22 +1067,16 @@ class ThreadLineApp(App):
 
     async def send_message(self, text: str) -> None:
         """
-        Send one message; stream the real reply into the transcript.
+        Start one message turn; generation runs as a worker task.
 
         IN
             text: the user's message, stripped and non-empty.
 
         FLOW
-            Mount user band + spinner, lock input, await
-            store.send_turn. Service calls on_text_chunk per
-            streamed chunk; callback buffers text and re-renders
-            markdown throttled to ~50ms, first chunk swaps spinner
-            for the reply block. Success: final exact render, head
-            updated, summarized notice if reported. Error: pink
-            status only, partial reply stays visible. Input always
-            unlocked at the end. No fake reply on any failure:
-            database down or missing API key returns an error and
-            nothing is saved.
+            Mount user band + spinner, lock input, start
+            _generate as a Textual worker and return immediately
+            so key events (Ctrl+C) process during generation.
+            Worker = asyncio task on UI thread, not a thread.
         """
         if self.current_conversation_id is None:
             self.set_status("Start a conversation first.")
@@ -1081,20 +1090,50 @@ class ThreadLineApp(App):
         thinking = ThinkingSpinner()
         await transcript.mount(thinking)
         transcript.scroll_end(animate=False)
-
         self._thinking = True
         user_input = self.query_one("#user-input", ChatInput)
         user_input.disabled = True
+        self._generation_worker = self.run_worker(
+            self._generate(text, transcript, thinking)
+        )
 
+    async def _generate(
+        self, text: str, transcript: VerticalScroll,
+        thinking: ThinkingSpinner,
+    ) -> None:
+        """
+        Stream one reply (worker task body).
+
+        INTENT
+            Same streaming logic as before, moved out of the
+            submit handler. Service calls on_text_chunk per chunk;
+            callback buffers and re-renders markdown throttled
+            ~50ms, first chunk swaps spinner for reply block.
+            Success: final render, head updated, summarized
+            notice. Error/timeout: resync head, pink status,
+            partial stays. Input always unlocked at the end.
+            No fake reply on any failure.
+
+        IMPORTANT
+            Timeouts (2026-12-28): no chunk for
+            GENERATION_STALL_SECONDS kills the turn; every chunk
+            resets that timer. GENERATION_TOTAL_SECONDS caps the
+            whole turn. Both cancel send_turn, so service T3
+            persists failed + partial. Double Ctrl+C cancels
+            this worker the same way, then app exits.
+        """
+        user_input = self.query_one("#user-input", ChatInput)
         reply_block: MessageBlock | None = None
         buffer = ""
         last_render = 0.0
+        last_chunk_at = time.monotonic()
 
         def on_text_chunk(chunk_text: str) -> None:
-            """Buffer streamed text; repaint markdown throttled."""
-            nonlocal reply_block, buffer, last_render
+            """Buffer streamed text; repaint throttled; reset stall."""
+            nonlocal reply_block, buffer, last_render, last_chunk_at
             buffer += chunk_text
             now = time.monotonic()
+            last_chunk_at = now
             if reply_block is None:
                 thinking.remove()
                 reply_block = MessageBlock("assistant", buffer)
@@ -1105,23 +1144,70 @@ class ThreadLineApp(App):
                 last_render = now
             transcript.scroll_end(animate=False)
 
-        try:
-            result = await self.store.send_turn(
-                self.current_conversation_id,
-                self._expected_previous_turn_id,
-                text,
-                on_text_chunk,
+        async def run_turn() -> dict[str, Any]:
+            """send_turn with stall + total timeout enforcement."""
+            send_task = asyncio.ensure_future(
+                self.store.send_turn(
+                    self.current_conversation_id,
+                    self._expected_previous_turn_id,
+                    text,
+                    on_text_chunk,
+                )
             )
+            started = time.monotonic()
+            try:
+                while True:
+                    now = time.monotonic()
+                    stall_left = (
+                        GENERATION_STALL_SECONDS - (now - last_chunk_at)
+                    )
+                    total_left = (
+                        GENERATION_TOTAL_SECONDS - (now - started)
+                    )
+                    wait = min(stall_left, total_left)
+                    if wait <= 0:
+                        send_task.cancel()
+                        await asyncio.gather(
+                            send_task, return_exceptions=True
+                        )
+                        if total_left <= 0:
+                            raise TimeoutError(
+                                "Generation timed out after "
+                                f"{int(GENERATION_TOTAL_SECONDS)}s"
+                            )
+                        raise TimeoutError(
+                            "Generation stalled: no reply chunk for "
+                            f"{int(GENERATION_STALL_SECONDS)}s"
+                        )
+                    done, _pending = await asyncio.wait(
+                        {send_task}, timeout=wait
+                    )
+                    if send_task in done:
+                        return send_task.result()
+            except asyncio.CancelledError:
+                # Double Ctrl+C: cancel inner turn so service T3
+                # persists failed + partial before we exit.
+                send_task.cancel()
+                await asyncio.gather(
+                    send_task, return_exceptions=True
+                )
+                raise
+
+        try:
+            result = await run_turn()
+        except asyncio.CancelledError:
+            thinking.remove()
+            raise
         except Exception as exc:
             thinking.remove()
-            # T1 may have advanced the DB head before this turn
-            # failed; resync so the next send is not rejected as
-            # stale forever.
+            # T1 may have advanced DB head before failure; resync
+            # so next send is not rejected as stale forever.
             await self._resync_head()
             self.set_status(str(exc))
             return
         finally:
             self._thinking = False
+            self._generation_worker = None
             user_input.disabled = False
             user_input.focus()
 
