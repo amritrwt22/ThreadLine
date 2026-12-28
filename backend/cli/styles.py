@@ -156,7 +156,11 @@ Screen {{
 .enter-hint .key {{ color: {ORANGE}; }}
 
 /* Landing recent rows + view-all link -------------------------------- */
-#recent-label {{ margin-bottom: 1; }}
+#body-landing {{ align-horizontal: center; }}
+#landing-column {{ width: 76; height: auto; margin-top: 2; }}
+.landing-center {{ width: 100%; text-align: center; }}
+.landing-title {{ width: 100%; }}
+#recent-label {{ margin: 2 0 1 0; }}
 #recent-rows {{ height: auto; }}
 .recent-row {{
     height: 1;
@@ -171,7 +175,9 @@ Screen {{
 .recent-time {{ width: auto; color: {FAINT}; }}
 #view-all {{
     color: {ORANGE};
-    margin: 0 0 0 3;
+    width: 100%;
+    text-align: center;
+    margin: 1 0 0 0;
     height: 1;
 }}
 #view-all:hover {{ text-style: bold; }}
