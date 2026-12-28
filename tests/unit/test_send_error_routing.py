@@ -69,7 +69,7 @@ class FakeStore:
             ]
             raise StaleConversationError("stale")
         if self.mode == "busy":
-            raise ConversationBusyError("busy")
+            raise ConversationBusyError("busy", retry_after_seconds=45)
         if self.mode == "dbdown":
             raise DatabaseUnavailableError("db down")
         if self.mode == "nokey":
@@ -158,7 +158,7 @@ def test_busy_does_not_reload_or_resync():
     )
     assert "busy msg" in state["texts"]
     assert any("another tab is generating" in e
-               for e in state["errors"])
+               and "~45s" in e for e in state["errors"])
     assert state["head"] == 5
     assert not state["disabled"]
 
@@ -235,3 +235,35 @@ def test_stale_unsent_band_gone_on_reopen():
     assert "hllo unsaved" not in state["texts"]
     assert "from other tab" in state["texts"]
     assert state["errors"] == []
+
+
+def test_failed_history_marker():
+    """Failed assistant rows show marker; completed do not."""
+    async def scenario():
+        store = FakeStore()
+        store.history = [
+            {"role": "assistant", "content": "partial text",
+             "status": "failed"},
+            {"role": "assistant", "content": "",
+             "status": "failed"},
+            {"role": "assistant", "content": "full reply",
+             "status": "completed"},
+        ]
+        app = ThreadLineApp(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await app.open_conversation(1)
+            await pilot.pause()
+            from backend.cli.widgets import SubLine
+            return {
+                "texts": transcript_texts(app),
+                "sublines": [
+                    str(w.render()) for w in app.query(SubLine)
+                ],
+            }
+    state = asyncio.run(scenario())
+    assert "partial text" in state["texts"]
+    assert "full reply" in state["texts"]
+    markers = [t for t in state["sublines"]
+               if "generation failed" in t]
+    assert len(markers) == 2

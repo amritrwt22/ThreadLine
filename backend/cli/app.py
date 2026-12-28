@@ -1258,11 +1258,22 @@ class ThreadLineApp(App):
             thinking.remove()
             # Other tab generating now; reload would show half
             # state and go stale again. ErrorLine only, wait.
-            await transcript.mount(ErrorLine(
-                "Not sent — another tab is generating in this "
-                "conversation. Wait, then press ↑ and Enter "
-                "to resend."
-            ))
+            # retry_after_seconds is the worst case until the
+            # streaming row expires; live replies finish sooner.
+            wait = getattr(exc, "retry_after_seconds", None)
+            if wait is not None:
+                message = (
+                    "Not sent — another tab is generating in "
+                    f"this conversation. Try again in up to "
+                    f"~{wait}s (↑ Enter)."
+                )
+            else:
+                message = (
+                    "Not sent — another tab is generating in "
+                    "this conversation. Wait, then press ↑ "
+                    "and Enter to resend."
+                )
+            await transcript.mount(ErrorLine(message))
             transcript.scroll_end(animate=False)
             return
         except (
@@ -1312,11 +1323,20 @@ class ThreadLineApp(App):
         await transcript.remove_children()
         for message in messages:
             content = message["content"]
-            if message.get("status") == "failed" and not content:
-                content = "(generation failed)"
-            await transcript.mount(
-                MessageBlock(message["role"], content)
+            failed = (
+                message["role"] == "assistant"
+                and message.get("status") == "failed"
             )
+            if content:
+                await transcript.mount(
+                    MessageBlock(message["role"], content)
+                )
+            if failed:
+                # Partial/empty failed reply must not look
+                # complete or blank in history.
+                await transcript.mount(
+                    SubLine("generation failed — incomplete")
+                )
         if messages:
             await transcript.mount(
                 SubLine(f"Loaded {len(messages)} previous messages")

@@ -388,3 +388,34 @@ start), DB clock, no schema change.
   untouched.
 - ConversationBusyError carries retry_after_seconds
   (worst-case wait; UI display is part 2).
+
+### The two problems this solves
+
+Problem 1: a tab that stops mid-generation (crash, killed
+terminal) leaves its assistant message `streaming` in the
+DB. That blocks every other already-open tab on the same
+conversation with "busy" forever, because the only cleanup
+was boot recovery marking streaming messages failed — an
+open tab never re-runs boot recovery.
+
+Problem 2: that boot behaviour itself was harmful. Marking
+ALL streaming messages failed at boot also fails a message
+that is truly still generating in another tab.
+
+Fix: expiry factor. Only expired streaming messages are
+marked failed — older than MAX_STREAMING_AGE_SECONDS (240s;
+generation caps at 180s, so older means owner is dead).
+This now runs at two times:
+- At sending a chat (inside T1): only that single
+  conversation's expired streaming message is marked
+  failed, then the send proceeds. A young streaming message
+  means another tab is truly generating: busy error with
+  worst-case wait (retry_after_seconds), shown in the
+  ErrorLine as "Try again in up to ~Ns".
+- At boot: expired streaming messages in ALL conversations
+  are marked failed; live generations are untouched.
+
+History display: failed assistant messages show their
+partial content (if any) plus a sub-line
+"generation failed — incomplete", never blank or
+fake-complete.
