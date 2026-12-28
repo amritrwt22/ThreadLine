@@ -240,28 +240,33 @@ class ThreadLineApp(App):
 
             # Screen 1: landing — title box + recent + view all.
             with Vertical(id="body-landing", classes="body"):
-                for warning in self.boot_warnings:
+                # Centered column (2026-12-28 redesign): fixed
+                # width, heading/hint/label centered, rows flush.
+                with Vertical(id="landing-column"):
+                    for warning in self.boot_warnings:
+                        yield Static(
+                            f"⚠ {warning}", classes="boot-warning"
+                        )
                     yield Static(
-                        f"⚠ {warning}", classes="boot-warning"
+                        "Welcome back",
+                        classes="heading landing-center",
                     )
-                yield Static("Welcome back", classes="heading")
-                yield Static(
-                    "Start a new conversation", classes="subheading"
-                )
-                yield Input(
-                    placeholder="Conversation title…",
-                    id="landing-title",
-                    classes="title-input",
-                )
-                yield Static(
-                    "Enter ↵ to create  ·  ↓ recent  ·  type /quit to exit",
-                    classes="enter-hint",
-                )
-                yield Static(
-                    "Recent", id="recent-label", classes="section-label"
-                )
-                yield Vertical(id="recent-rows")
-                yield ViewAllLink()
+                    yield Input(
+                        placeholder="Conversation title…",
+                        id="landing-title",
+                        classes="title-input landing-title",
+                    )
+                    yield Static(
+                        "Enter ↵ to create  ·  ↓ recent  ·  "
+                        "type /quit to exit",
+                        classes="enter-hint landing-center",
+                    )
+                    yield Static(
+                        "RECENT", id="recent-label",
+                        classes="section-label landing-center",
+                    )
+                    yield Vertical(id="recent-rows")
+                    yield ViewAllLink()
 
             # Screen 2: full conversation list.
             with Vertical(id="body-list", classes="body hidden"):
