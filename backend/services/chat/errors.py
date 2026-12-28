@@ -18,4 +18,18 @@ class StaleConversationError(RuntimeError):
 
 
 class ConversationBusyError(RuntimeError):
-    """Raised when the conversation already has an active generation."""
+    """
+    Raised when the conversation already has an active generation.
+
+    retry_after_seconds: worst-case wait until the streaming
+    row expires (None when unknown). Live generation usually
+    finishes far sooner.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        retry_after_seconds: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds

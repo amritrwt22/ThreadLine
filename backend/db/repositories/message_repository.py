@@ -103,8 +103,11 @@ FUNCTIONS
         existing summary checkpoint until the target token count is reached.
         Handle unknown token counts without treating them as zero.
 
-    has_active_assistant_generation
-        Check whether an active assistant generation exists in a conversation
+    get_streaming_generation_age_seconds
+        Age of the streaming assistant row, for busy/expiry checks
+
+    mark_expired_streaming_messages_failed
+        Mark expired streaming rows failed (one or all conversations)
     
 TRANSACTION GROUPING
 
@@ -1321,90 +1324,69 @@ def get_messages_for_summarization(
 # ---------------------------------------------------------------------------
 
 
-def has_active_assistant_generation(
+def get_streaming_generation_age_seconds(
     conn: Connection,
     conversation_id: int,
-) -> bool:
-    """Check whether an active assistant generation exists in a conversation.
+) -> float | None:
+    """
+    Age in seconds of the streaming assistant row, if any.
+
+    One query serves the busy check, the expiry decision and
+    the wait-time estimate. Age uses the database clock
+    (NOW() - created_at), so all tabs agree. Caller holds
+    the conversation row lock (T1).
 
     IN
-        conn
-            An open Psycopg connection.
-
-        conversation_id
-            int, identifier of the conversation to check.
-
+        conn: caller-owned connection/transaction.
+        conversation_id: conversation to check.
     OUT
-        bool
-
-        True  - An assistant message with streaming status exists.
-        False - No active assistant generation exists.
-
-    STEPS
-        1. Check for an assistant message with streaming status.
-        2. Ensure its parent conversation is active.
-        3. Return the result using PostgreSQL EXISTS.
-
-    This function is used during T1 to prevent multiple active assistant
-    generations within the same conversation.
-
-    It should be called after lock_active_conversation() has acquired
-    the conversation row lock.
-
-    The row lock serializes concurrent T1 requests so they cannot both
-    pass this check simultaneously.
-
-    This function only checks the database. It does not acquire locks,
-    modify records or manage transactions.
+        float age in seconds, or None when no assistant
+        message is streaming in this conversation.
     """
-
     with conn.cursor() as cur:
-
-        # EXISTS returns True as soon as a matching streaming assistant
-        # message is found, without retrieving the actual message record.
-        #
-        # The JOIN excludes messages belonging to soft-deleted conversations.
         cur.execute(
             """
-            SELECT EXISTS (
-                SELECT 1
-                FROM messages AS m
-                JOIN conversations AS c
-                  ON c.id = m.conversation_id
-                WHERE m.conversation_id = %s
-                  AND m.role = 'assistant'
-                  AND m.status = 'streaming'
-                  AND c.deleted_at IS NULL
-            )
+            SELECT EXTRACT(EPOCH FROM (NOW() - m.created_at))
+            FROM messages AS m
+            JOIN conversations AS c
+              ON c.id = m.conversation_id
+            WHERE m.conversation_id = %s
+              AND m.role = 'assistant'
+              AND m.status = 'streaming'
+              AND c.deleted_at IS NULL
+            ORDER BY m.created_at DESC
+            LIMIT 1
             """,
             (conversation_id,),
         )
-
         row = cur.fetchone()
+        return float(row[0]) if row else None
 
-        return row[0]
 
-# -----------------------------------------------------------------------------
-# RECOVER INTERRUPTED GENERATIONS
-# -----------------------------------------------------------------------------
-
-def mark_streaming_assistant_messages_failed(conn: Connection) -> int:
+def mark_expired_streaming_messages_failed(
+    conn: Connection,
+    max_age_seconds: int,
+    conversation_id: int | None = None,
+) -> int:
     """
-    Mark every assistant message still in the streaming state as failed.
+    Mark expired streaming assistant messages as failed.
 
-    INTENT
-        Startup recovery after a crash: a streaming row with no live
-        process generating it would block its conversation forever via
-        the busy check, so it is closed out as failed.
+    A streaming row older than max_age_seconds belongs to a
+    dead process (generation caps at 180s); younger rows may
+    still be generating in another tab and are untouched.
+    Age uses DB clock: NOW() - created_at.
 
     IN
-        conn
-            Connection, caller-owned connection and transaction.
-
+        conn: caller-owned connection/transaction.
+        max_age_seconds: age limit for expiry.
+        conversation_id (optional, default None): one
+            conversation when given (T1 send path, caller
+            holds row lock); all conversations when omitted
+            (boot recovery).
     OUT
-        int, number of assistant messages marked failed.
+        int, rows marked failed. Partial content kept,
+        token counter not incremented.
     """
-
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -1412,6 +1394,10 @@ def mark_streaming_assistant_messages_failed(conn: Connection) -> int:
             SET status = 'failed'
             WHERE role = 'assistant'
               AND status = 'streaming'
-            """
+              AND created_at < NOW()
+                  - make_interval(secs => %s)
+              AND (%s IS NULL OR conversation_id = %s)
+            """,
+            (max_age_seconds, conversation_id, conversation_id),
         )
         return cur.rowcount

@@ -358,3 +358,33 @@ never see it.
 
 Routing by exception type (`backend/services/chat/errors.py`),
 never by matching error text.
+
+## Streaming expiry / busy handling (decided 2026-12-28, part 1)
+
+A crashed tab leaves its assistant row `streaming` forever:
+open tabs got ConversationBusyError forever (recovery ran
+only at boot), and boot recovery marked ALL streaming rows
+failed, killing live generations in other tabs.
+
+Fix: age decides. Generation caps at 180s, so a streaming
+row older than MAX_STREAMING_AGE_SECONDS = 240 (180 + 60
+buffer) belongs to a dead process. Age from
+messages.created_at (placeholder insertion = streaming
+start), DB clock, no schema change.
+
+- Repository `get_streaming_generation_age_seconds(conn,
+  conversation_id) -> float | None`: one SELECT serving
+  busy check, expiry decision and wait estimate. Replaces
+  has_active_assistant_generation.
+- Repository `mark_expired_streaming_messages_failed(conn,
+  max_age_seconds, conversation_id=None)`: optional id =
+  one conversation (T1 send path, row lock held), omitted
+  = all conversations (boot recovery). Replaces
+  mark_streaming_assistant_messages_failed.
+- T1: age None -> proceed; age > 240 -> mark failed,
+  proceed same attempt; age <= 240 -> ConversationBusyError
+  with retry_after_seconds = ceil(240 - age), rollback.
+- Boot recovery: same function unscoped; live rows
+  untouched.
+- ConversationBusyError carries retry_after_seconds
+  (worst-case wait; UI display is part 2).

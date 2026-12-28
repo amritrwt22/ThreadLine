@@ -63,6 +63,7 @@ DESIGN BOUNDARIES
 
 import asyncio
 import logging
+import math
 
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -80,8 +81,8 @@ from backend.db.repositories.conversation_repository import (
     lock_active_conversation,
 )
 from backend.db.repositories.message_repository import (
-    has_active_assistant_generation,
-    mark_streaming_assistant_messages_failed,
+    get_streaming_generation_age_seconds,
+    mark_expired_streaming_messages_failed,
 )
 from backend.services.chat.errors import (
     ConversationBusyError,
@@ -97,6 +98,10 @@ from backend.services.chat.turn_persistence import (
 
 
 logger = logging.getLogger(__name__)
+
+# A streaming row older than this belongs to a dead process:
+# generation caps at 180s, plus 60s buffer for the T3 write.
+MAX_STREAMING_AGE_SECONDS = 240
 
 
 
@@ -292,15 +297,33 @@ async def start_chat_turn(
                         f"current turn: {latest_turn_id}."
                     )
 
-                # Reject another submission if an assistant response
-                # is already streaming in this conversation.
-                if has_active_assistant_generation(
-                    conn=conn,
-                    conversation_id=conversation_id,
-                ):
+                # One age query decides all three cases:
+                #   None    -> nobody generating, proceed
+                #   > limit -> dead tab's row, expire, proceed
+                #   <=limit -> live generation, reject as busy
+                streaming_age = (
+                    get_streaming_generation_age_seconds(
+                        conn=conn,
+                        conversation_id=conversation_id,
+                    )
+                )
+                if streaming_age is None:
+                    pass  # No active generation.
+                elif streaming_age > MAX_STREAMING_AGE_SECONDS:
+                    # Owner process died mid-generation; close
+                    # its row failed so this send can proceed.
+                    mark_expired_streaming_messages_failed(
+                        conn=conn,
+                        max_age_seconds=MAX_STREAMING_AGE_SECONDS,
+                        conversation_id=conversation_id,
+                    )
+                else:
                     raise ConversationBusyError(
                         f"Conversation {conversation_id} already has "
-                        f"an active assistant generation."
+                        f"an active assistant generation.",
+                        retry_after_seconds=math.ceil(
+                            MAX_STREAMING_AGE_SECONDS - streaming_age
+                        ),
                     )
 
             # Create both messages, advance the conversation head,
@@ -570,7 +593,9 @@ def recover_interrupted_chat_turns(
         - Does not record a successful LLM invocation.
         - Generated chunks are not available after an unexpected restart
           because individual chunks are not persisted to PostgreSQL.
-        - The MVP recovery approach assumes a single application worker.
+        - Only expired rows (older than MAX_STREAMING_AGE_SECONDS)
+          are marked failed, so a live generation in another tab
+          is never killed by booting this one.
 
     FLOW
         1. Begin a database transaction.
@@ -582,7 +607,9 @@ def recover_interrupted_chat_turns(
 
     with pool.connection() as conn:
         with conn.transaction():
-            recovered = mark_streaming_assistant_messages_failed(conn)
+            recovered = mark_expired_streaming_messages_failed(
+                conn, max_age_seconds=MAX_STREAMING_AGE_SECONDS
+            )
     if recovered:
         logger.warning(
             "Recovered %d interrupted assistant message(s).", recovered
