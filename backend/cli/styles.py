@@ -156,6 +156,7 @@ Screen {{
 .enter-hint .key {{ color: {ORANGE}; }}
 
 /* Landing recent rows + view-all link -------------------------------- */
+#recent-label {{ margin-bottom: 1; }}
 #recent-rows {{ height: auto; }}
 .recent-row {{
     height: 1;
