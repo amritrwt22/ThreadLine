@@ -1,0 +1,2 @@
+# Dev/test dependencies (not needed to run ThreadLine)
+pytest

@@ -69,7 +69,13 @@ from textual.widgets import Input, ListView, Static
 
 from backend.cli import commands
 from backend.llm.model_catalog import MODELS, ModelInfo, get_model
-from backend.cli.commands import UnavailableStore
+from backend.cli.commands import (
+    ConversationBusyError,
+    DatabaseUnavailableError,
+    NoGeminiClientError,
+    StaleConversationError,
+    UnavailableStore,
+)
 from backend.cli.styles import APP_CSS, CLI_THEME
 from backend.cli.widgets import (
     ChatInput,
@@ -979,6 +985,53 @@ class ThreadLineApp(App):
     # OPEN / CREATE CONVERSATION
     # ------------------------------------------------------------------
 
+    async def _load_conversation_state(
+        self, conversation_id: int
+    ) -> bool:
+        """
+        Load a conversation from DB into UI state + transcript.
+
+        INTENT
+            Shared by open_conversation (opening) and stale-error
+            reload (multi-tab: DB has turns screen does not).
+            Fetches conversation row + history first; only then
+            updates id/title/head and re-renders, so a failed
+            fetch never blanks the transcript or half-updates
+            state.
+
+        IN
+            conversation_id: conversation to load.
+        OUT
+            True if loaded; False if fetch failed or the
+            conversation does not exist (screen untouched).
+        """
+        # Fetch conversation row (head, title).
+        result = await self._db(
+            commands.cmd_select_conversation, self.store,
+            conversation_id,
+        )
+        if result is None:
+            return False
+        message, conversation = result
+        if conversation is None:
+            self.set_status(message)
+            return False
+        # Fetch history before mutating anything.
+        history = await self._db(
+            commands.cmd_fetch_history, self.store,
+            conversation["id"],
+        )
+        if history is None:
+            return False
+        # Both fetches ok: update state + screen together.
+        self.current_conversation_id = conversation["id"]
+        self.current_conversation_title = conversation["title"]
+        self._expected_previous_turn_id = conversation.get(
+            "latest_turn_id"
+        )
+        await self._render_history(history)
+        return True
+
     async def open_conversation(self, conversation_id: int) -> None:
         """
         Make a conversation active and show its chat.
@@ -986,31 +1039,8 @@ class ThreadLineApp(App):
         IN
             conversation_id: id from a recent row or list row.
         """
-        result = await self._db(
-            commands.cmd_select_conversation, self.store,
-            conversation_id,
-        )
-        if result is None:
-            return
-        message, conversation = result
-        if conversation is None:
-            self.set_status(message)
-            return
-        self.current_conversation_id = conversation["id"]
-        self.current_conversation_title = conversation["title"]
-        # Remember the conversation head from the DB row just
-        # fetched; no extra query needed.
-        self._expected_previous_turn_id = conversation.get(
-            "latest_turn_id"
-        )
-        history = await self._db(
-            commands.cmd_fetch_history, self.store,
-            conversation["id"],
-        )
-        if history is None:
-            return
-        await self._render_history(history)
-        self.show_mode("chat")
+        if await self._load_conversation_state(conversation_id):
+            self.show_mode("chat")
 
     async def create_conversation(self, title: str) -> None:
         """
@@ -1203,10 +1233,36 @@ class ThreadLineApp(App):
         except asyncio.CancelledError:
             thinking.remove()
             raise
+        except StaleConversationError as exc:
+            thinking.remove()
+            # Other tab saved a turn; this send saved nothing.
+            # Reload screen from DB: unsaved band gone, other
+            # tab turns visible, head copied.
+            if self.current_conversation_id is not None:
+                await self._load_conversation_state(
+                    self.current_conversation_id
+                )
+            self.set_status(str(exc))
+            return
+        except ConversationBusyError as exc:
+            thinking.remove()
+            # Other tab generating now; reload would show half
+            # state and go stale again. Error only, wait.
+            self.set_status(str(exc))
+            return
+        except (
+            DatabaseUnavailableError, NoGeminiClientError
+        ) as exc:
+            thinking.remove()
+            # Blocked before T1: nothing saved, head unmoved.
+            # No resync, no reload; error only.
+            self.set_status(str(exc))
+            return
         except Exception as exc:
             thinking.remove()
-            # T1 may have advanced DB head before failure; resync
-            # so next send is not rejected as stale forever.
+            # Own generation failure: T1 advanced DB head,
+            # partial on screen. Resync head only so next send
+            # is not rejected as stale forever.
             await self._resync_head()
             self.set_status(str(exc))
             return

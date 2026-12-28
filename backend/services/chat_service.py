@@ -83,6 +83,11 @@ from backend.db.repositories.message_repository import (
     has_active_assistant_generation,
     mark_streaming_assistant_messages_failed,
 )
+from backend.services.chat.errors import (
+    ConversationBusyError,
+    ConversationNotFoundError,
+    StaleConversationError,
+)
 from backend.services.chat.turn_persistence import (
     create_chat_turn_messages, 
     persist_failed_chat_turn,
@@ -94,16 +99,6 @@ from backend.services.chat.turn_persistence import (
 logger = logging.getLogger(__name__)
 
 
-class ConversationNotFoundError(RuntimeError):
-    """Raised when the requested active conversation does not exist."""
-
-
-class StaleConversationError(RuntimeError):
-    """Raised when the submitting tab has outdated conversation history."""
-
-
-class ConversationBusyError(RuntimeError):
-    """Raised when the conversation already has an active generation."""
 
 
 def _build_chat_prompt_messages(

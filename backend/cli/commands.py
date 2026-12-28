@@ -51,6 +51,14 @@ from __future__ import annotations
 
 from typing import Any
 
+# Send-error types re-exported for app.py routing. Lightweight
+# module: no LangChain/psycopg pulled into the CLI.
+from backend.services.chat.errors import (
+    ConversationBusyError,
+    ConversationNotFoundError,
+    StaleConversationError,
+)
+
 # ----------------------------------------------------------------------------
 # UNAVAILABLE STORE (database down at boot)
 # ----------------------------------------------------------------------------
