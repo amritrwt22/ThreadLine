@@ -576,6 +576,22 @@ class StatusLine(Static):
         )
 
 
+class ErrorLine(StatusLine):
+    """
+    Permanent pink send-error line in the transcript.
+
+    Session-only (decided 2026-12-28): never saved to DB, gone
+    on reopen, other tabs never see it. Sits under the user
+    band that failed to send so the message never silently
+    disappears; replaces the 2s footer flash for send errors.
+    """
+
+    def __init__(self, message: str) -> None:
+        """IN message: error text after the "::" prefix."""
+        super().__init__("pink", message)
+        self._raw = message
+
+
 class SubLine(Static):
     """
     Grey "⎿" detail line under a message (Claude style).

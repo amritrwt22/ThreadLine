@@ -81,6 +81,7 @@ from backend.cli.widgets import (
     ChatInput,
     CommandMenu,
     ConversationItem,
+    ErrorLine,
     MaskLogo,
     MessageBlock,
     StatusLine,
@@ -1242,21 +1243,38 @@ class ThreadLineApp(App):
                 await self._load_conversation_state(
                     self.current_conversation_id
                 )
-            self.set_status(str(exc))
+            # Keep the unsent band visible (session-only, not
+            # in DB) with the error under it, so the typed
+            # message never silently disappears.
+            await transcript.mount(MessageBlock("user", text))
+            await transcript.mount(ErrorLine(
+                "Not sent — conversation was updated in "
+                "another tab. Refreshed; press ↑ and Enter "
+                "to resend."
+            ))
+            transcript.scroll_end(animate=False)
             return
         except ConversationBusyError as exc:
             thinking.remove()
             # Other tab generating now; reload would show half
-            # state and go stale again. Error only, wait.
-            self.set_status(str(exc))
+            # state and go stale again. ErrorLine only, wait.
+            await transcript.mount(ErrorLine(
+                "Not sent — another tab is generating in this "
+                "conversation. Wait, then press ↑ and Enter "
+                "to resend."
+            ))
+            transcript.scroll_end(animate=False)
             return
         except (
             DatabaseUnavailableError, NoGeminiClientError
         ) as exc:
             thinking.remove()
             # Blocked before T1: nothing saved, head unmoved.
-            # No resync, no reload; error only.
-            self.set_status(str(exc))
+            # No resync, no reload; ErrorLine under the band.
+            await transcript.mount(ErrorLine(
+                f"Not sent — {exc}"
+            ))
+            transcript.scroll_end(animate=False)
             return
         except Exception as exc:
             thinking.remove()
@@ -1264,7 +1282,8 @@ class ThreadLineApp(App):
             # partial on screen. Resync head only so next send
             # is not rejected as stale forever.
             await self._resync_head()
-            self.set_status(str(exc))
+            await transcript.mount(ErrorLine(str(exc)))
+            transcript.scroll_end(animate=False)
             return
         finally:
             self._thinking = False

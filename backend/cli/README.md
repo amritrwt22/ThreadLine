@@ -335,3 +335,26 @@ returns → chunks stream, keys still process → success: final render,
 head updated, unlock. Failure/timeout: T3 failed + partial, resync head,
 error shown, unlock, app stays open. Double Ctrl+C: cancel worker, T3
 failed + partial, exit.
+
+
+## Send-error display (decided 2026-12-28)
+
+Send errors show as a permanent pink `::` ErrorLine in the
+transcript under the user band, never a 2s footer flash.
+Session-only: not saved to DB, gone on reopen, other tabs
+never see it.
+
+- Stale (other tab saved a turn): reload conversation from DB,
+  then re-mount the unsent band + ErrorLine ("Not sent —
+  conversation was updated in another tab. Refreshed; press
+  ↑ and Enter to resend."). Typed message never silently
+  disappears; manual resend only, no auto-resend.
+- Busy (other tab generating): band stays, ErrorLine says wait
+  and resend. No reload, no resync.
+- DB down / no API key: band stays, ErrorLine with reason.
+  Nothing saved, head unmoved.
+- Own generation failure/timeout: partial stays, ErrorLine
+  under it, head resynced only.
+
+Routing by exception type (`backend/services/chat/errors.py`),
+never by matching error text.

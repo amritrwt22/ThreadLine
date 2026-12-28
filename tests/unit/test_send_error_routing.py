@@ -25,7 +25,7 @@ from backend.cli.commands import (
     NoGeminiClientError,
     StaleConversationError,
 )
-from backend.cli.widgets import MessageBlock
+from backend.cli.widgets import ErrorLine, MessageBlock
 
 
 class FakeStore:
@@ -101,6 +101,7 @@ async def run_scenario(mode, text="hello"):
         await pilot.press("enter")
         await pilot.pause(0.6)
         state = {
+            "errors": [e._raw for e in app.query(ErrorLine)],
             "texts": transcript_texts(app),
             "head": app._expected_previous_turn_id,
             "disabled": user_input.disabled,
@@ -116,7 +117,11 @@ def test_stale_reloads_conversation_from_db():
     )
     texts = state["texts"]
     assert "from other tab" in texts
-    assert "hllo unsaved" not in texts
+    # Unsent band kept session-only under refreshed history,
+    # ErrorLine explains; neither is in DB.
+    assert "hllo unsaved" in texts
+    assert any("Not sent" in e and "another tab" in e
+               for e in state["errors"])
     assert state["head"] == 6
     assert not state["disabled"]
 
@@ -152,6 +157,8 @@ def test_busy_does_not_reload_or_resync():
         run_scenario("busy", "busy msg")
     )
     assert "busy msg" in state["texts"]
+    assert any("another tab is generating" in e
+               for e in state["errors"])
     assert state["head"] == 5
     assert not state["disabled"]
 
@@ -163,6 +170,7 @@ def test_db_down_and_no_key_do_nothing():
             run_scenario(mode, f"{mode} msg")
         )
         assert f"{mode} msg" in state["texts"]
+        assert any("Not sent" in e for e in state["errors"])
         assert state["head"] == 5
         assert not state["disabled"]
 
@@ -175,6 +183,7 @@ def test_generation_failure_resyncs_head_only():
     texts = state["texts"]
     assert "fail msg" in texts
     assert "partial answer" in texts
+    assert any("gemini boom" in e for e in state["errors"])
     assert state["head"] == 7
     assert not state["disabled"]
 
@@ -199,3 +208,30 @@ def test_open_conversation_still_works():
     assert state["mode"] == "chat"
     assert "old q" in state["texts"]
     assert state["head"] == 5
+
+
+def test_stale_unsent_band_gone_on_reopen():
+    """Session-only: reopening shows DB truth, no unsent band."""
+    async def scenario():
+        store = FakeStore()
+        app = ThreadLineApp(store=store)
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await app.open_conversation(1)
+            await pilot.pause()
+            user_input = app.query_one("#user-input", Input)
+            store.mode = "stale"
+            user_input.value = "hllo unsaved"
+            await pilot.press("enter")
+            await pilot.pause(0.6)
+            assert "hllo unsaved" in transcript_texts(app)
+            await app.open_conversation(1)
+            await pilot.pause()
+            return {
+                "texts": transcript_texts(app),
+                "errors": [e._raw for e in app.query(ErrorLine)],
+            }
+    state = asyncio.run(scenario())
+    assert "hllo unsaved" not in state["texts"]
+    assert "from other tab" in state["texts"]
+    assert state["errors"] == []
